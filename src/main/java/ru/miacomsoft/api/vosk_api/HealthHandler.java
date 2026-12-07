@@ -1,0 +1,47 @@
+package ru.miacomsoft.api.vosk_api;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * GET /health
+ *
+ * 200 { "status": "ok", "ready": true, "sampleRate": 16000, "activeRequests": 0 }
+ * 503 { "status": "not ready", "ready": false }
+ */
+public final class HealthHandler implements HttpHandler {
+
+    @Override
+    public void handle(HttpExchange ex) throws IOException {
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+
+        if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            ex.sendResponseHeaders(405, -1);
+            ex.close();
+            return;
+        }
+
+        boolean ready = VoskEngine.isReady();
+        JSONObject resp = new JSONObject();
+        resp.put("status", ready ? "ok" : "not ready");
+        resp.put("ready", ready);
+        resp.put("sampleRate", VoskEngine.getSampleRate());
+        resp.put("activeRequests", VoskEngine.getActiveRequests());
+        if (Config.get() != null) {
+            resp.put("port", Config.get().getPort());
+        }
+
+        byte[] b = resp.toString().getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(ready ? 200 : 503, b.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(b);
+        }
+        ex.close();
+    }
+}
