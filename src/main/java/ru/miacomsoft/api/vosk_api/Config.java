@@ -5,6 +5,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,18 +15,15 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Конфигурация сервиса «Voice input» (ASR).
+ * Конфигурация сервиса «Voice input» (ASR), аналогичная проекту 2.
  *
- * Файл config.json ищется в таком порядке:
+ * Порядок поиска config.json:
  *   1) системное свойство  -Dconfig=/abs/path/to/config.json
- *   2) первый CLI-аргумент, не начинающийся с "-":
- *        java -jar VoskApiService.jar /abs/path/to/config.json
- *   3) ./config.json относительно рабочего каталога
- *
- * Если файла нет — он создаётся С КОММЕНТАРИЯМИ (пример — DEFAULT_CONFIG_TEMPLATE).
- * Если родительских каталогов нет — они создаются автоматически.
- * Путь по умолчанию указывает на модели из проекта 3, но пользователь может
- * поменять modelPath на любой другой каталог с моделью Vosk.
+ *   2) первый CLI-аргумент, не начинающийся с "-"
+ *   3) файл config.json рядом с .jar (или в target/classes при запуске из IDEA)
+ *   4) файл ./config.json в текущем рабочем каталоге
+ *   5) если нигде нет — создается config.json по умолчанию с комментариями
+ *      (рядом с .jar или в корне проекта).
  */
 public final class Config {
 
@@ -33,22 +31,13 @@ public final class Config {
     public static final int    DEFAULT_SAMPLE_RATE   = 16000;
     public static final long   DEFAULT_MAX_BODY      = 268_435_456L; // 256 MB
 
-    /**
-     * Путь к модели Vosk по умолчанию. Ссылается на каталог с моделями
-     * из проекта 3 (VoskStenographer). Прямые слэши — работают и на Windows,
-     * и на Linux/macOS. Пользователь может переопределить это поле в
-     * config.json, если модель лежит в другом месте.
-     */
+    // Путь к модели Vosk по умолчанию (ссылается на проект 3).
     public static final String DEFAULT_MODEL_PATH =
-            "C:\\JavaProject\\VoskApiService_git\\vosk-model\\vosk-model-small-ru-0.22";
+            "C:/JavaProject/VoskStenographerConsole_003/vosk-model/vosk-model-small-ru-0.22";
 
-    /**
-     * Альтернативные каталоги моделей проекта 3, которые перечислены
-     * в комментариях config.json. НЕ используются автоматически —
-     * только как подсказка для пользователя при редактировании.
-     */
+    // Альтернативные модели для подсказки в комментариях
     public static final String[] MODEL_SUGGESTIONS = new String[] {
-            "C:\\JavaProject\\VoskApiService_git\\vosk-model\\vosk-model-small-ru-0.22",
+            "C:/JavaProject/VoskStenographerConsole_003/vosk-model/vosk-model-small-ru-0.22",
             "C:/JavaProject/VoskStenographerConsole_003/vosk-model/vosk-model-ru-0.10",
             "/home/myasnikov/IdeaProjects/vosk-stenographer-java/vosk-model-ru-0.10"
     };
@@ -88,29 +77,26 @@ public final class Config {
     // ============================================================
 
     public static synchronized void load(String[] args) throws IOException {
-        Path path = resolvePath(args);
+        // 1. Пытаемся найти существующий файл по всем путям
+        Path path = findConfigPath(args);
 
-        // Нет ни -Dconfig, ни CLI-аргумента, ни ./config.json.
+        // 2. Если не нашли — создаем по умолчанию
         if (path == null) {
-            Log.warn("config.json not found — running with built-in defaults. "
-                    + "Pass -Dconfig=/path/to/config.json or an absolute path "
-                    + "as the first CLI argument to use a custom config.");
-            INSTANCE = defaults(null);
-            return;
-        }
-
-        // Если файла нет — создаём с комментариями.
-        if (!Files.isRegularFile(path)) {
-            Path parent = path.toAbsolutePath().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
+            path = chooseDefaultPath();
+            Path abs = path.toAbsolutePath();
+            try {
+                Path parent = abs.getParent();
+                if (parent != null) Files.createDirectories(parent);
+                Files.writeString(path, defaultConfigContent(), StandardCharsets.UTF_8);
+                Log.info("config.json не найден — создан по умолчанию: " + abs);
+            } catch (IOException e) {
+                Log.warn("Не удалось создать " + abs + ": " + e.getMessage());
+                INSTANCE = defaults(null);
+                return;
             }
-            Log.warn("config.json not found at " + path.toAbsolutePath()
-                    + " — creating default config WITH COMMENTS");
-            Files.writeString(path, DEFAULT_CONFIG_TEMPLATE, StandardCharsets.UTF_8);
         }
 
-        // Читаем и парсим.
+        // 3. Читаем и парсим
         String raw = Files.readString(path, StandardCharsets.UTF_8);
         String json = stripJsonComments(raw);
 
@@ -162,50 +148,56 @@ public final class Config {
         Log.setDebug(debug);
 
         Log.info("Config loaded from: " + path.toAbsolutePath());
-        Log.info("  port        = " + port);
-        Log.info("  modelPath   = " + modelPath);
-        Log.info("  sampleRate  = " + sampleRate);
-        Log.info("  apiKeys     = " + (apiKeys.isEmpty() ? "<any non-empty>" : apiKeys.size() + " key(s)"));
-        Log.info("  maxBodyBytes= " + maxBodyBytes);
-        Log.info("  debug       = " + debug);
     }
 
     // ============================================================
-    //  Поиск пути к config.json
+    //  Пути
     // ============================================================
 
-    /**
-     * Возвращает путь к конфигу или null, если не задан ни один вариант
-     * и ./config.json не существует.
-     *
-     * Порядок:
-     *   1) -Dconfig=/abs/path
-     *   2) первый CLI-аргумент (не начинается с "-")
-     *   3) ./config.json (если существует)
-     */
-    private static Path resolvePath(String[] args) {
+    private static Path findConfigPath(String[] args) {
+        // 1) -Dconfig
         String sysProp = System.getProperty("config");
         if (sysProp != null && !sysProp.isBlank()) {
-            Path p = Paths.get(sysProp.trim());
-            Log.info("Config path from -Dconfig: " + p.toAbsolutePath());
-            return p;
+            return Paths.get(sysProp.trim());
         }
+        // 2) CLI аргумент
         if (args != null) {
             for (String a : args) {
-                if (a == null || a.isBlank() || a.startsWith("-")) {
-                    continue;
-                }
-                Path p = Paths.get(a.trim());
-                Log.info("Config path from CLI argument: " + p.toAbsolutePath());
-                return p;
+                if (a == null || a.isBlank() || a.startsWith("-")) continue;
+                return Paths.get(a.trim());
             }
         }
-        Path cwd = Paths.get("config.json");
-        if (Files.isRegularFile(cwd)) {
-            Log.info("Config path from working directory: " + cwd.toAbsolutePath());
-            return cwd;
+        // 3) рядом с .jar / в target/classes
+        Path jarConfig = jarDir().resolve("config.json");
+        if (Files.isRegularFile(jarConfig)) {
+            return jarConfig;
+        }
+        // 4) в текущем рабочем каталоге
+        Path cwdConfig = Paths.get("config.json");
+        if (Files.isRegularFile(cwdConfig)) {
+            return cwdConfig;
         }
         return null;
+    }
+
+    private static Path chooseDefaultPath() {
+        Path jar = jarDir();
+        String name = jar.getFileName() == null ? "" : jar.getFileName().toString();
+        // При запуске из IDE (target/classes) создаем в корне проекта
+        if ("classes".equals(name) || "test-classes".equals(name)) {
+            return Paths.get("config.json");
+        }
+        // Иначе — рядом с .jar
+        return jar.resolve("config.json");
+    }
+
+    private static Path jarDir() {
+        try {
+            Path p = Paths.get(Config.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return Files.isDirectory(p) ? p : p.getParent();
+        } catch (URISyntaxException e) {
+            return Paths.get(".");
+        }
     }
 
     private static Config defaults(Path sourcePath) {
@@ -221,7 +213,7 @@ public final class Config {
     }
 
     // ============================================================
-    //  strip комментариев (// и /* */), как в проекте 3
+    //  strip комментариев (// и /* */)
     // ============================================================
 
     static String stripJsonComments(String src) {
@@ -283,11 +275,7 @@ public final class Config {
     //  Шаблон config.json по умолчанию (с комментариями)
     // ============================================================
 
-    private static final String DEFAULT_CONFIG_TEMPLATE = buildDefaultConfigTemplate();
-
-    private static String buildDefaultConfigTemplate() {
-        // Все строковые значения прогоняем через JSONObject.quote(),
-        // чтобы обратные слэши в путях Windows корректно экранировались.
+    private static String defaultConfigContent() {
         String qModel       = JSONObject.quote(DEFAULT_MODEL_PATH);
         String qSuggest1    = JSONObject.quote(MODEL_SUGGESTIONS[0]);
         String qSuggest2    = JSONObject.quote(MODEL_SUGGESTIONS[1]);
