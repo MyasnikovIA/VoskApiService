@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>VoskApiService — тестовая страница</title>
+    <style>
+        :root {
+            --bg: #0b1120;
+            --card: #111827;
+            --card-2: #1f2937;
+            --border: #374151;
+            --text: #e5e7eb;
+            --muted: #9ca3af;
+            --accent: #3b82f6;
+            --accent-hover: #2563eb;
+            --ok: #10b981;
+            --warn: #f59e0b;
+            --err: #ef4444;
+        }
+        * { box-sizing: border-box; }
+        html, body {
+            margin: 0; padding: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+            font-size: 15px;
+            line-height: 1.5;
+        }
+        code {
+            background: var(--card-2);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: "SF Mono", Menlo, monospace;
+            font-size: 0.9em;
+            color: #fbbf24;
+        }
+        .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+        header { margin-bottom: 24px; }
+        header h1 { margin: 0 0 8px; font-size: 28px; }
+        header p { margin: 0; color: var(--muted); }
+
+        .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+        }
+        .card.wide { grid-column: 1 / -1; }
+        @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+
+        .card h2 { margin: 0 0 16px; font-size: 18px; font-weight: 600; }
+        label { display: block; margin-bottom: 12px; font-size: 14px; color: var(--muted); }
+        input[type=text], input[type=url], input[type=password] {
+            display: block; width: 100%; margin-top: 4px; padding: 8px 12px;
+            background: var(--card-2); color: var(--text);
+            border: 1px solid var(--border); border-radius: 8px;
+            font: inherit; outline: none;
+        }
+        input:focus { border-color: var(--accent); }
+        button {
+            padding: 8px 16px; font: inherit;
+            background: var(--accent); color: white;
+            border: none; border-radius: 8px; cursor: pointer;
+            transition: background 0.15s;
+        }
+        button:hover:not(:disabled) { background: var(--accent-hover); }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        button.secondary {
+            background: var(--card-2); color: var(--text);
+            border: 1px solid var(--border);
+        }
+        button.secondary:hover:not(:disabled) { background: var(--border); }
+        button.small { padding: 4px 10px; font-size: 13px; }
+        .row { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+        .row.wrap { flex-wrap: wrap; }
+        .hint { font-size: 13px; color: var(--muted); margin: 4px 0 12px; }
+        .status {
+            padding: 8px 12px; border-radius: 8px;
+            background: var(--card-2); color: var(--muted);
+            font-size: 14px;
+            border-left: 3px solid var(--border);
+        }
+        .status.ok { border-left-color: var(--ok); color: var(--ok); }
+        .status.err { border-left-color: var(--err); color: var(--err); }
+        .status.warn { border-left-color: var(--warn); color: var(--warn); }
+        .status.recording {
+            border-left-color: var(--err);
+            color: var(--err);
+            animation: pulse 1.2s ease-in-out infinite;
+        }
+        @keyframes pulse { 50% { opacity: 0.5; } }
+        .timer {
+            font-family: "SF Mono", Menlo, monospace;
+            font-size: 32px; text-align: center;
+            margin: 12px 0; color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+        .file-btn {
+            display: inline-block; padding: 10px 16px;
+            background: var(--card-2); border: 1px dashed var(--border);
+            border-radius: 8px; cursor: pointer;
+            color: var(--text); font-size: 14px;
+            transition: background 0.15s, border-color 0.15s;
+        }
+        .file-btn:hover { background: var(--border); border-color: var(--accent); }
+        .file-btn input[type=file] { display: none; }
+        .result {
+            background: var(--card-2); padding: 16px; border-radius: 8px;
+            min-height: 60px; font-size: 18px; line-height: 1.6;
+            white-space: pre-wrap; word-break: break-word;
+        }
+        .error-box {
+            background: rgba(239, 68, 68, 0.1);
+            border: 1px solid var(--err);
+            color: var(--err);
+            padding: 12px 16px; border-radius: 8px;
+            margin-top: 12px; font-size: 14px;
+        }
+        pre#logContent {
+            background: #0a0f1a; color: #d1d5db;
+            padding: 12px; border-radius: 8px;
+            max-height: 400px; overflow: auto;
+            font-family: "SF Mono", Menlo, monospace;
+            font-size: 12.5px; line-height: 1.5;
+            margin: 0 0 12px;
+            border: 1px solid var(--border);
+        }
+        .stats {
+            display: flex; gap: 16px; flex-wrap: wrap;
+            font-size: 13px; color: var(--muted);
+            margin-top: 12px;
+        }
+        .stats span { white-space: nowrap; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>🎤 VoskApiService — тест</h1>
+        <p>Проверка и демонстрация офлайн-сервиса распознавания речи</p>
+    </header>
+
+    <div class="grid">
+
+        <section class="card">
+            <h2>⚙️ Настройки</h2>
+            <label>URL сервиса
+                <input type="text" id="baseUrl" value="http://127.0.0.1:8087">
+            </label>
+            <label>API-ключ
+                <input type="text" id="apiKey" value="test-key" placeholder="должен быть непустым">
+            </label>
+            <p class="hint">
+                Если в <code>config.json</code> массив <code>apiKeys</code> пуст —
+                сервер принимает любой непустой ключ.
+            </p>
+            <button id="btnHealth">Проверить /health</button>
+            <div id="healthStatus" class="status" style="margin-top: 12px;">Не проверено</div>
+        </section>
+
+        <section class="card">
+            <h2>🎙️ Запись с микрофона</h2>
+            <p class="hint">Требуется HTTPS или localhost. Разрешите доступ к микрофону.</p>
+            <div class="row">
+                <button id="btnRecord">● Начать запись</button>
+                <button id="btnStop" class="secondary" disabled>■ Остановить</button>
+            </div>
+            <div id="recStatus" class="status">Готов</div>
+            <div id="recTimer" class="timer">00:00</div>
+        </section>
+
+        <section class="card">
+            <h2>📁 WAV-файл</h2>
+            <p class="hint">PCM mono, 16-bit, 16 кГц</p>
+            <label class="file-btn">
+                <input type="file" id="fileInput" accept="audio/*,.wav,.raw">
+                Выбрать файл и распознать
+            </label>
+            <div id="fileStatus" class="status" style="margin-top: 12px;">Файл не выбран</div>
+        </section>
+
+        <section class="card">
+            <h2>🧪 Быстрые тесты</h2>
+            <p class="hint">Проверка граничных случаев API</p>
+            <div class="row wrap">
+                <button id="btnTestSilence" class="secondary">Тишина (1 с)</button>
+                <button id="btnTestNoAuth" class="secondary">Без ключа → 401</button>
+                <button id="btnTestNoFile" class="secondary">Без файла → 400</button>
+            </div>
+        </section>
+
+        <section class="card wide">
+            <h2>📝 Результат</h2>
+            <div id="resultText" class="result">—</div>
+            <div id="resultError" class="error-box" hidden></div>
+            <div id="stats" class="stats" hidden></div>
+        </section>
+
+        <section class="card wide">
+            <h2>📋 Лог</h2>
+            <pre id="logContent"></pre>
+            <button id="btnClearLog" class="secondary small">Очистить</button>
+        </section>
+
+    </div>
+</div>
+
+<script>
+    (() => {
+        'use strict';
+
+        const $ = (id) => document.getElementById(id);
+        const AC = window.AudioContext || window.webkitAudioContext;
+
+        // ─── Логгер ────────────────────────────────────────────────────────
+        const logColors = { info: '#9ca3af', ok: '#10b981', warn: '#f59e0b', err: '#ef4444' };
+        function log(msg, level = 'info') {
+            const el = document.createElement('div');
+            const ts = new Date().toLocaleTimeString('ru-RU');
+            el.style.color = logColors[level] || logColors.info;
+            el.textContent = `[${ts}] ${msg}`;
+            $('logContent').appendChild(el);
+            $('logContent').scrollTop = $('logContent').scrollHeight;
+        }
+        $('btnClearLog').addEventListener('click', () => { $('logContent').innerHTML = ''; });
+
+        // ─── Утилиты ───────────────────────────────────────────────────────
+        const formatTime = (sec) =>
+            `${Math.floor(sec / 60).toString().padStart(2, '0')}:` +
+            `${Math.floor(sec % 60).toString().padStart(2, '0')}`;
+        const getBaseUrl = () => $('baseUrl').value.trim().replace(/\/+$/, '');
+        const getApiKey = () => $('apiKey').value.trim();
+        const authHeaders = () => {
+            const k = getApiKey();
+            return k ? { 'Authorization': `Bearer ${k}` } : {};
+        };
+
+        // ─── Result / Error ────────────────────────────────────────────────
+        function showResult(text) {
+            $('resultText').textContent = text || '(пусто)';
+            $('resultError').hidden = true;
+        }
+        function showError(msg) {
+            $('resultError').hidden = false;
+            $('resultError').textContent = 'Ошибка: ' + msg;
+            $('resultText').textContent = '—';
+        }
+        function showStats(items) {
+            const el = $('stats');
+            el.innerHTML = '';
+            el.hidden = false;
+            for (const [k, v] of items) {
+                const s = document.createElement('span');
+                s.innerHTML = `<b>${k}:</b> ${v}`;
+                el.appendChild(s);
+            }
+        }
+
+        // ─── WAV encoding ──────────────────────────────────────────────────
+        function encodeWav(float32, sampleRate) {
+            const n = float32.length;
+            const buf = new ArrayBuffer(44 + n * 2);
+            const view = new DataView(buf);
+            const writeStr = (off, s) => {
+                for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+            };
+            writeStr(0, 'RIFF');
+            view.setUint32(4, 36 + n * 2, true);
+            writeStr(8, 'WAVE');
+            writeStr(12, 'fmt ');
+            view.setUint32(16, 16, true);          // chunk size
+            view.setUint16(20, 1, true);           // PCM
+            view.setUint16(22, 1, true);           // mono
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);           // block align
+            view.setUint16(34, 16, true);          // bits per sample
+            writeStr(36, 'data');
+            view.setUint32(40, n * 2, true);
+
+            let off = 44;
+            for (let i = 0; i < n; i++) {
+                let s = float32[i];
+                if (s > 1) s = 1; else if (s < -1) s = -1;
+                view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+                off += 2;
+            }
+            return new Blob([buf], { type: 'audio/wav' });
+        }
+
+        function resampleLinear(input, fromRate, toRate) {
+            if (fromRate === toRate) return input;
+            const ratio = fromRate / toRate;
+            const outLen = Math.round(input.length / ratio);
+            const out = new Float32Array(outLen);
+            for (let i = 0; i < outLen; i++) {
+                const src = i * ratio;
+                const i0 = Math.floor(src);
+                const i1 = Math.min(i0 + 1, input.length - 1);
+                const f = src - i0;
+                out[i] = input[i0] * (1 - f) + input[i1] * f;
+            }
+            return out;
+        }
+
+        function mergeChunks(chunks) {
+            let total = 0;
+            for (const c of chunks) total += c.length;
+            const out = new Float32Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.length; }
+            return out;
+        }
+
+        // ─── Health check ──────────────────────────────────────────────────
+        $('btnHealth').addEventListener('click', async () => {
+            const url = `${getBaseUrl()}/health`;
+            log(`→ GET ${url}`);
+            const status = $('healthStatus');
+            status.className = 'status';
+            status.textContent = 'Проверка...';
+            try {
+                const t0 = performance.now();
+                const r = await fetch(url, { method: 'GET' });
+                const ms = Math.round(performance.now() - t0);
+                const data = await r.json().catch(() => ({}));
+                log(`← ${r.status} ${r.statusText} (${ms} ms)`, r.ok ? 'ok' : 'err');
+                log(JSON.stringify(data, null, 2));
+
+                if (r.ok && data.ready) {
+                    status.className = 'status ok';
+                    status.textContent =
+                        `OK · ready=${data.ready} · ${data.sampleRate} Гц · ` +
+                        `активных запросов: ${data.activeRequests}` +
+                        (data.port ? ` · порт ${data.port}` : '');
+                } else if (r.status === 503) {
+                    status.className = 'status warn';
+                    status.textContent = `Сервис отвечает, но модель не готова (${data.status || 'not ready'})`;
+                } else {
+                    status.className = 'status err';
+                    status.textContent = `HTTP ${r.status} ${r.statusText}`;
+                }
+            } catch (e) {
+                log(`✗ ${e.message}`, 'err');
+                status.className = 'status err';
+                status.textContent = `Сетевая ошибка: ${e.message}`;
+            }
+        });
+
+        // ─── Запись с микрофона ────────────────────────────────────────────
+        let audioCtx = null, mediaStream = null, srcNode = null, procNode = null;
+        let recChunks = [];
+        let recStart = 0, recTimer = null;
+
+        $('btnRecord').addEventListener('click', async () => {
+            if (!navigator.mediaDevices?.getUserMedia) {
+                log('getUserMedia недоступен. Нужен HTTPS или localhost.', 'err');
+                return;
+            }
+            if (!AC) { log('AudioContext не поддерживается этим браузером.', 'err'); return; }
+
+            try {
+                mediaStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        channelCount: 1,
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    }
+                });
+
+                // Пытаемся получить AudioContext на 16 кГц, иначе — нативный
+                try { audioCtx = new AC({ sampleRate: 16000 }); }
+                catch { audioCtx = new AC(); }
+                if (audioCtx.state === 'suspended') await audioCtx.resume();
+                const sr = audioCtx.sampleRate;
+
+                srcNode = audioCtx.createMediaStreamSource(mediaStream);
+                procNode = audioCtx.createScriptProcessor(4096, 1, 1);
+                recChunks = [];
+                procNode.onaudioprocess = (e) => {
+                    recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+                };
+                srcNode.connect(procNode);
+                procNode.connect(audioCtx.destination);
+
+                recStart = performance.now();
+                recTimer = setInterval(() => {
+                    const s = (performance.now() - recStart) / 1000;
+                    $('recTimer').textContent = formatTime(s);
+                    if (s >= 120) {
+                        log('Достигнут лимит 120 с — останавливаем.', 'warn');
+                        stopRecording();
+                    }
+                }, 200);
+
+                $('btnRecord').disabled = true;
+                $('btnStop').disabled = false;
+                $('recStatus').className = 'status recording';
+                $('recStatus').textContent = '● Запись...';
+                log(`Запись начата (AudioContext sampleRate=${sr})`, 'ok');
+            } catch (e) {
+                log(`Ошибка микрофона: ${e.message}`, 'err');
+                $('recStatus').className = 'status err';
+                $('recStatus').textContent = `Ошибка: ${e.message}`;
+            }
+        });
+
+        $('btnStop').addEventListener('click', stopRecording);
+
+        async function stopRecording() {
+            if (!procNode) return;
+            clearInterval(recTimer);
+
+            try { procNode.disconnect(); } catch {}
+            try { srcNode.disconnect(); } catch {}
+            mediaStream.getTracks().forEach(t => t.stop());
+
+            const srcRate = audioCtx?.sampleRate || 16000;
+            const pcm = mergeChunks(recChunks);
+            recChunks = [];
+            try { await audioCtx?.close(); } catch {}
+            audioCtx = null; srcNode = null; procNode = null; mediaStream = null;
+
+            $('btnRecord').disabled = false;
+            $('btnStop').disabled = true;
+
+            if (pcm.length === 0) {
+                $('recStatus').className = 'status warn';
+                $('recStatus').textContent = 'Нет данных';
+                log('Аудио не записано', 'warn');
+                return;
+            }
+
+            let pcm16 = pcm;
+            if (srcRate !== 16000) {
+                log(`Ресемплинг ${srcRate} → 16000`, 'info');
+                pcm16 = resampleLinear(pcm, srcRate, 16000);
+            }
+            const dur = pcm16.length / 16000;
+            $('recStatus').className = 'status ok';
+            $('recStatus').textContent = `Записано ${dur.toFixed(2)} с`;
+            log(`Запись завершена: ${pcm16.length} сэмплов, ${dur.toFixed(2)} с`, 'ok');
+
+            const wav = encodeWav(pcm16, 16000);
+            await transcribe(wav, 'recording.wav', { duration: dur, sampleRate: 16000 });
+        }
+
+        // ─── Файл ──────────────────────────────────────────────────────────
+        $('fileInput').addEventListener('change', async (e) => {
+            const f = e.target.files[0];
+            if (!f) return;
+            $('fileStatus').className = 'status ok';
+            $('fileStatus').textContent = `${f.name} · ${f.size} байт`;
+            log(`Файл: ${f.name} (${f.size} байт)`, 'info');
+            await transcribe(f, f.name, { fileSize: f.size });
+            e.target.value = '';
+        });
+
+        // ─── Отправка на /v1/tools/asr ─────────────────────────────────────
+        async function transcribe(blob, filename, meta = {}) {
+            const url = `${getBaseUrl()}/v1/tools/asr`;
+            const fd = new FormData();
+            fd.append('file', blob, filename);
+
+            log(`→ POST ${url}`, 'info');
+            log(`  file="${filename}", size=${blob.size}`, 'info');
+
+            try {
+                const t0 = performance.now();
+                const r = await fetch(url, {
+                    method: 'POST',
+                    headers: authHeaders(),
+                    body: fd
+                });
+                const ms = Math.round(performance.now() - t0);
+                const raw = await r.text();
+                let data;
+                try { data = JSON.parse(raw); } catch { data = { raw }; }
+
+                log(`← ${r.status} ${r.statusText} (${ms} ms)`, r.ok ? 'ok' : 'err');
+                log(JSON.stringify(data, null, 2));
+
+                if (r.ok) {
+                    showResult(data.text ?? '');
+                    const stats = [['HTTP', r.status], ['время', `${ms} мс`]];
+                    if (meta.duration != null) stats.push(['длительность', `${meta.duration.toFixed(2)} с`]);
+                    if (meta.sampleRate != null) stats.push(['частота', `${meta.sampleRate} Гц`]);
+                    if (meta.fileSize != null) stats.push(['размер файла', `${meta.fileSize} байт`]);
+                    showStats(stats);
+                } else {
+                    const msg = data?.error?.message || data?.raw || `HTTP ${r.status}`;
+                    showError(msg);
+                }
+            } catch (e) {
+                log(`✗ ${e.message}`, 'err');
+                showError(e.message);
+            }
+        }
+
+        // ─── Тесты ─────────────────────────────────────────────────────────
+        $('btnTestSilence').addEventListener('click', async () => {
+            log('Тест: 1 секунда тишины (16 кГц, mono, 16-bit)', 'info');
+            const pcm = new Float32Array(16000);
+            const wav = encodeWav(pcm, 16000);
+            await transcribe(wav, 'silence.wav', { duration: 1, sampleRate: 16000 });
+        });
+
+        $('btnTestNoAuth').addEventListener('click', async () => {
+            const url = `${getBaseUrl()}/v1/tools/asr`;
+            const fd = new FormData();
+            fd.append('file', new Blob([new Uint8Array(100)], { type: 'audio/wav' }), 'x.wav');
+            log(`Тест: без Authorization — ожидаем 401`, 'info');
+            try {
+                const r = await fetch(url, { method: 'POST', body: fd });
+                const data = await r.json().catch(() => ({}));
+                const ok = r.status === 401;
+                log(`← ${r.status} (ожидалось 401) — ${ok ? 'PASS' : 'FAIL'}`, ok ? 'ok' : 'warn');
+                log(JSON.stringify(data));
+                if (ok) showResult('PASS: сервер вернул 401 без ключа');
+                else showError(`FAIL: получен ${r.status}, ожидался 401`);
+            } catch (e) {
+                log(`✗ ${e.message}`, 'err');
+            }
+        });
+
+        $('btnTestNoFile').addEventListener('click', async () => {
+            const url = `${getBaseUrl()}/v1/tools/asr`;
+            const fd = new FormData();
+            fd.append('other', 'value');
+            log(`Тест: без поля "file" — ожидаем 400`, 'info');
+            try {
+                const r = await fetch(url, {
+                    method: 'POST',
+                    headers: authHeaders(),
+                    body: fd
+                });
+                const data = await r.json().catch(() => ({}));
+                const ok = r.status === 400;
+                log(`← ${r.status} (ожидалось 400) — ${ok ? 'PASS' : 'FAIL'}`, ok ? 'ok' : 'warn');
+                log(JSON.stringify(data));
+                if (ok) showResult('PASS: сервер вернул 400 без файла');
+                else showError(`FAIL: получен ${r.status}, ожидался 400`);
+            } catch (e) {
+                log(`✗ ${e.message}`, 'err');
+            }
+        });
+
+        // ─── Приветствие ───────────────────────────────────────────────────
+        log('Страница загружена. Нажмите «Проверить /health», чтобы начать.', 'info');
+        if (location.protocol !== 'https:' &&
+            !['localhost', '127.0.0.1'].includes(location.hostname)) {
+            log('⚠ Микрофон работает только на HTTPS или localhost.', 'warn');
+        }
+    })();
+</script>
+</body>
+</html>
