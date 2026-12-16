@@ -17,14 +17,14 @@ import java.util.List;
 /**
  * Захват звука с микрофона (или Stereo Mix / Monitor of ...),
  * потоковое распознавание через VoskEngine.Stream и отправка
- * PARTIAL/RECOGNIZED сообщений на TranscriptServer (Server_message.git).
+ * PARTIAL/RECOGNIZED сообщений на TranscriptServer.
  *
- * Поддерживает:
- *   • выбор устройства по имени (audioDevice);
- *   • устройства, не поддерживающие 16k/16-bit/mono (Stereo Mix, Monitor of ...);
- *   • автоматический даунмикс стерео→моно и ресемплинг в sampleRate.
- *
- * Реализует AudioSource — используется в Main / GuiApp наравне с WasapiLoopback.
+ * Два режима использования:
+ *   • Одиночный:  new MicrophoneCapture(rate, device) — использует
+ *     статический VoskEngine.newStream() и default-deviceName из TranscriptClient.
+ *   • Многоканальный: new MicrophoneCapture(rate, device, engine, deviceName) —
+ *     каждый канал использует СВОЙ VoskEngine-инстанс (свою копию модели)
+ *     и шлёт сообщения под СВОИМ deviceName.
  */
 public final class MicrophoneCapture implements AudioSource {
 
@@ -32,17 +32,32 @@ public final class MicrophoneCapture implements AudioSource {
 
     private final int sampleRate;
     private final String audioDevice;
+    private final VoskEngine engine;      // nullable
+    private final String deviceName;      // nullable
+
     private volatile boolean running = true;
     private Thread thread;
     private TargetDataLine line;
+
+    // ---- Совместимые конструкторы (одиночный режим) ----
 
     public MicrophoneCapture(int sampleRate) {
         this(sampleRate, "");
     }
 
     public MicrophoneCapture(int sampleRate, String audioDevice) {
+        this(sampleRate, audioDevice, null, null);
+    }
+
+    // ---- Многоканальный конструктор ----
+
+    public MicrophoneCapture(int sampleRate, String audioDevice,
+                             VoskEngine engine, String deviceName) {
         this.sampleRate = sampleRate;
         this.audioDevice = audioDevice == null ? "" : audioDevice.trim();
+        this.engine = engine;
+        this.deviceName = (deviceName == null || deviceName.isBlank())
+                ? null : deviceName;
     }
 
     @Override
@@ -52,7 +67,9 @@ public final class MicrophoneCapture implements AudioSource {
         thread.setDaemon(true);
         thread.start();
         Log.info("MicrophoneCapture started (sampleRate=" + sampleRate
-                + ", device='" + (audioDevice.isEmpty() ? "<default>" : audioDevice) + "')");
+                + ", device='" + (audioDevice.isEmpty() ? "<default>" : audioDevice) + "'"
+                + ", deviceName='" + (deviceName == null ? "<default>" : deviceName) + "'"
+                + ", engine=" + (engine == null ? "static" : "instance") + ")");
     }
 
     @Override
@@ -75,13 +92,6 @@ public final class MicrophoneCapture implements AudioSource {
     //  Список доступных входных устройств (для GUI)
     // ------------------------------------------------------------
 
-    /**
-     * Вернуть список имён входных аудиоустройств.
-     * Перечисляем ВСЕ микшеры, у которых есть хотя бы одна TargetDataLine —
-     * без привязки к формату. Сюда попадут и микрофоны, и Stereo Mix,
-     * и PulseAudio "Monitor of ...", и BlackHole.
-     * Первый элемент — "" (псевдоним устройства по умолчанию).
-     */
     public static List<String> listInputDevices() {
         List<String> result = new ArrayList<>();
         result.add(""); // "" = default
@@ -96,8 +106,7 @@ public final class MicrophoneCapture implements AudioSource {
                         result.add(name);
                     }
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
         return result;
     }
@@ -112,7 +121,6 @@ public final class MicrophoneCapture implements AudioSource {
                     AudioFormat.Encoding.PCM_SIGNED,
                     sampleRate, 16, 1, 2, sampleRate, false);
 
-            // ---- Выбор устройства ----
             if (audioDevice.isEmpty()) {
                 DataLine.Info info = new DataLine.Info(TargetDataLine.class, preferred);
                 if (AudioSystem.isLineSupported(info)) {
@@ -154,7 +162,6 @@ public final class MicrophoneCapture implements AudioSource {
             line.start();
             Log.info("MicrophoneCapture: line opened, capturing... format=" + actual);
 
-            int bytesPerSample = actual.getSampleSizeInBits() / 8;
             int frameSize = actual.getFrameSize();
             int srcRate = (int) actual.getSampleRate();
             int framesPerChunk = Math.max(1, srcRate * CHUNK_MS / 1000);
@@ -162,7 +169,7 @@ public final class MicrophoneCapture implements AudioSource {
 
             TranscriptClient tc = TranscriptClient.get();
 
-            try (VoskEngine.Stream stream = VoskEngine.newStream()) {
+            try (VoskEngine.Stream stream = openStream()) {
                 while (running) {
                     int n = line.read(buffer, 0, buffer.length);
                     if (n <= 0) continue;
@@ -177,11 +184,11 @@ public final class MicrophoneCapture implements AudioSource {
                     if (finalText != null && !finalText.isEmpty()) {
                         Log.info("MicrophoneCapture: RECOGNIZED (" + finalText.length()
                                 + " chars): " + shorten(finalText));
-                        if (tc != null) tc.sendRecognized(finalText);
+                        sendRecognized(tc, finalText);
                     } else {
                         String partial = stream.getLastPartial();
                         if (partial != null && !partial.isEmpty()) {
-                            if (tc != null) tc.sendPartial(partial);
+                            sendPartial(tc, partial);
                         }
                     }
                 }
@@ -189,7 +196,7 @@ public final class MicrophoneCapture implements AudioSource {
                 String tail = stream.finish();
                 if (tail != null && !tail.isEmpty()) {
                     Log.info("MicrophoneCapture: RECOGNIZED (tail): " + shorten(tail));
-                    if (tc != null) tc.sendRecognized(tail);
+                    sendRecognized(tc, tail);
                 }
             }
 
@@ -205,6 +212,25 @@ public final class MicrophoneCapture implements AudioSource {
                 }
             } catch (Exception ignored) {}
         }
+    }
+
+    // ---- Хелперы: выбор движка и отправка с учётом deviceName ----
+
+    private VoskEngine.Stream openStream() throws java.io.IOException {
+        if (engine != null) return engine.createStream();   // ← было engine.newStream()
+        return VoskEngine.newStream();                      // ← static, теперь снова есть
+    }
+
+    private void sendRecognized(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendRecognized(text, deviceName);
+        else                    tc.sendRecognized(text);
+    }
+
+    private void sendPartial(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendPartial(text, deviceName);
+        else                    tc.sendPartial(text);
     }
 
     // ------------------------------------------------------------
@@ -226,14 +252,12 @@ public final class MicrophoneCapture implements AudioSource {
     private TargetDataLine openNamedDevice(String deviceName, AudioFormat preferred) {
         Mixer.Info[] mixers = AudioSystem.getMixerInfo();
 
-        // 1) точное совпадение
         for (Mixer.Info mi : mixers) {
             if (deviceName.equals(mi.getName())) {
                 TargetDataLine l = tryOpen(mi, preferred);
                 if (l != null) return l;
             }
         }
-        // 2) частичное совпадение (case-insensitive)
         String needle = deviceName.toLowerCase();
         for (Mixer.Info mi : mixers) {
             String name = mi.getName() == null ? "" : mi.getName().toLowerCase();
@@ -249,7 +273,6 @@ public final class MicrophoneCapture implements AudioSource {
         try {
             Mixer mixer = AudioSystem.getMixer(mi);
 
-            // 1. Предпочтительный формат (16k mono 16-bit LE)
             DataLine.Info preferredInfo = new DataLine.Info(TargetDataLine.class, preferred);
             if (mixer.isLineSupported(preferredInfo)) {
                 try {
@@ -259,7 +282,6 @@ public final class MicrophoneCapture implements AudioSource {
                 } catch (Exception ignored) {}
             }
 
-            // 2. Любые форматы, которые поддерживает микшер
             Line.Info[] infos = mixer.getTargetLineInfo();
             for (Line.Info li : infos) {
                 if (!(li instanceof DataLine.Info)) continue;
@@ -274,7 +296,6 @@ public final class MicrophoneCapture implements AudioSource {
                         return l;
                     } catch (Exception ignored) {}
                 }
-                // 3. Последний шанс — формат по умолчанию
                 try {
                     TargetDataLine l = (TargetDataLine) mixer.getLine(dli);
                     l.open();
@@ -301,11 +322,6 @@ public final class MicrophoneCapture implements AudioSource {
                 && !f.isBigEndian();
     }
 
-    /**
-     * Привести произвольный PCM (16-bit signed, любое число каналов,
-     * любая частота, LE/BE) к целевому формату: 16-bit signed LE mono
-     * на частоте targetRate.
-     */
     private static byte[] convertToTargetFormat(byte[] raw, AudioFormat src, int targetRate) {
         int channels = src.getChannels();
         int srcRate = (int) src.getSampleRate();

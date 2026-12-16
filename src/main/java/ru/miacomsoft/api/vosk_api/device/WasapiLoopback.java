@@ -16,29 +16,38 @@ import java.util.List;
 /**
  * Захват системного звука (loopback) через Windows WASAPI.
  *
- * Не требует Stereo Mix и виртуальных аудиокабелей.
- * Захватывает то, что реально играет на выбранном устройстве
- * воспроизведения (наушники, динамики, USB-гарнитура).
- *
- * Работает только на Windows. На других ОС isSupported() = false,
- * listOutputDevices() возвращает пустой список, start() пишет в лог
- * и сразу возвращает управление.
+ * Поддерживает одиночный и многоканальный режимы:
+ *   • Одиночный:  new WasapiLoopback(device, rate) — статический движок,
+ *     default-deviceName.
+ *   • Многоканальный: new WasapiLoopback(device, rate, engine, deviceName) —
+ *     свой VoskEngine-инстанс и своё имя для отправки.
  */
 public final class WasapiLoopback implements AudioSource {
 
     private static final long BUFFER_DURATION_HNS = 500L * 10_000L;
     private static final int  IDLE_SLEEP_MS = 10;
 
-    private final String  endpointId;
-    private final String  friendlyName;
-    private final int     targetSampleRate;
+    private final String     endpointId;
+    private final String     friendlyName;
+    private final int        targetSampleRate;
+    private final VoskEngine engine;     // nullable
+    private final String     deviceName; // nullable
 
     private volatile boolean running = false;
     private Thread thread;
     private volatile Pointer audioClient;
     private volatile Pointer captureClient;
 
+    // ---- Совместимый конструктор ----
+
     public WasapiLoopback(AudioDeviceEntry device, int targetSampleRate) {
+        this(device, targetSampleRate, null, null);
+    }
+
+    // ---- Многоканальный конструктор ----
+
+    public WasapiLoopback(AudioDeviceEntry device, int targetSampleRate,
+                          VoskEngine engine, String deviceName) {
         if (device == null) throw new IllegalArgumentException("device is null");
         if (!device.isLoopback()) {
             throw new IllegalArgumentException("device is not LOOPBACK: " + device.type);
@@ -46,11 +55,10 @@ public final class WasapiLoopback implements AudioSource {
         this.endpointId = device.id;
         this.friendlyName = device.name;
         this.targetSampleRate = targetSampleRate;
+        this.engine = engine;
+        this.deviceName = (deviceName == null || deviceName.isBlank())
+                ? null : deviceName;
     }
-
-    // ============================================================
-    //  Публичный API
-    // ============================================================
 
     public static boolean isSupported() {
         return Platform.isWindows();
@@ -68,7 +76,9 @@ public final class WasapiLoopback implements AudioSource {
         thread.setDaemon(true);
         thread.start();
         Log.info("WasapiLoopback started (device='" + friendlyName
-                + "', sampleRate=" + targetSampleRate + ")");
+                + "', sampleRate=" + targetSampleRate
+                + ", deviceName='" + (deviceName == null ? "<default>" : deviceName) + "'"
+                + ", engine=" + (engine == null ? "static" : "instance") + ")");
     }
 
     @Override
@@ -270,7 +280,7 @@ public final class WasapiLoopback implements AudioSource {
             Memory pQpcPosOut = new Memory(8);
             Memory pNextOut   = new Memory(4);
 
-            try (VoskEngine.Stream stream = VoskEngine.newStream()) {
+            try (VoskEngine.Stream stream = openStream()) {
                 while (running) {
                     rc = vtInt(cc, 5, pNextOut);
                     if (rc < 0) {
@@ -313,11 +323,11 @@ public final class WasapiLoopback implements AudioSource {
                                 Log.info("WasapiLoopback: RECOGNIZED ("
                                         + finalText.length() + " chars): "
                                         + shorten(finalText));
-                                if (tc != null) tc.sendRecognized(finalText);
+                                sendRecognized(tc, finalText);
                             } else {
                                 String partial = stream.getLastPartial();
                                 if (partial != null && !partial.isEmpty()) {
-                                    if (tc != null) tc.sendPartial(partial);
+                                    sendPartial(tc, partial);
                                 }
                             }
                         }
@@ -333,7 +343,7 @@ public final class WasapiLoopback implements AudioSource {
                 String tail = stream.finish();
                 if (tail != null && !tail.isEmpty()) {
                     Log.info("WasapiLoopback: RECOGNIZED (tail): " + shorten(tail));
-                    if (tc != null) tc.sendRecognized(tail);
+                    sendRecognized(tc, tail);
                 }
             }
 
@@ -371,6 +381,25 @@ public final class WasapiLoopback implements AudioSource {
             running = false;
             Log.info("WasapiLoopback: stopped");
         }
+    }
+
+    // ---- Хелперы: выбор движка и отправка с учётом deviceName ----
+
+    private VoskEngine.Stream openStream() throws java.io.IOException {
+        if (engine != null) return engine.createStream();   // ← было engine.newStream()
+        return VoskEngine.newStream();
+    }
+
+    private void sendRecognized(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendRecognized(text, deviceName);
+        else                    tc.sendRecognized(text);
+    }
+
+    private void sendPartial(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendPartial(text, deviceName);
+        else                    tc.sendPartial(text);
     }
 
     // ============================================================

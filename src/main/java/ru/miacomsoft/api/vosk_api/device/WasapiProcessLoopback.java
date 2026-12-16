@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Захват звука конкретного процесса (Application Loopback API,
  * Windows 10 2004+ / build 19041+).
+ *
+ * Поддерживает одиночный и многоканальный режимы.
  */
 public final class WasapiProcessLoopback implements AudioSource {
 
@@ -27,9 +29,11 @@ public final class WasapiProcessLoopback implements AudioSource {
     private static final int  IDLE_SLEEP_MS       = 10;
     private static final long COMPLETION_TIMEOUT_MS = 10_000;
 
-    private final long   pid;
-    private final String processName;
-    private final int    targetSampleRate;
+    private final long       pid;
+    private final String     processName;
+    private final int        targetSampleRate;
+    private final VoskEngine engine;     // nullable
+    private final String     deviceName; // nullable
 
     private volatile boolean running = false;
     private Thread thread;
@@ -47,7 +51,16 @@ public final class WasapiProcessLoopback implements AudioSource {
     private Memory   comObjMemory;
     private Memory   vtableMemory;
 
+    // ---- Совместимый конструктор ----
+
     public WasapiProcessLoopback(AudioDeviceEntry device, int targetSampleRate) {
+        this(device, targetSampleRate, null, null);
+    }
+
+    // ---- Многоканальный конструктор ----
+
+    public WasapiProcessLoopback(AudioDeviceEntry device, int targetSampleRate,
+                                 VoskEngine engine, String deviceName) {
         if (device == null) throw new IllegalArgumentException("device is null");
         if (!device.isProcess()) {
             throw new IllegalArgumentException("device is not PROCESS: " + device.type);
@@ -61,6 +74,9 @@ public final class WasapiProcessLoopback implements AudioSource {
         this.pid = parsePid(device.id);
         this.processName = device.name;
         this.targetSampleRate = targetSampleRate;
+        this.engine = engine;
+        this.deviceName = (deviceName == null || deviceName.isBlank())
+                ? null : deviceName;
     }
 
     private static long parsePid(String s) {
@@ -87,7 +103,9 @@ public final class WasapiProcessLoopback implements AudioSource {
         thread.setDaemon(true);
         thread.start();
         Log.info("WasapiProcessLoopback started (process='" + processName
-                + "', pid=" + pid + ", sampleRate=" + targetSampleRate + ")");
+                + "', pid=" + pid + ", sampleRate=" + targetSampleRate
+                + ", deviceName='" + (deviceName == null ? "<default>" : deviceName) + "'"
+                + ", engine=" + (engine == null ? "static" : "instance") + ")");
     }
 
     @Override
@@ -124,7 +142,6 @@ public final class WasapiProcessLoopback implements AudioSource {
         try {
             buildCompletionHandler();
 
-            // AUDIOCLIENT_ACTIVATION_PARAMS (12 байт)
             activationParamsMem = new Memory(WasapiStructs.AUDIOCLIENT_ACTIVATION_PARAMS_SIZE);
             activationParamsMem.clear();
             activationParamsMem.setInt(0,
@@ -133,12 +150,10 @@ public final class WasapiProcessLoopback implements AudioSource {
             activationParamsMem.setInt(8,
                     WasapiStructs.PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE);
 
-            // PROPVARIANT (VT_BLOB)
             propVariantMem = buildPropVariantBlob(
                     activationParamsMem,
                     WasapiStructs.AUDIOCLIENT_ACTIVATION_PARAMS_SIZE);
 
-            // Device path
             String devicePath = WasapiStructs.VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK;
             devicePathMem = new Memory((devicePath.length() + 1) * 2L);
             devicePathMem.setWideString(0, devicePath);
@@ -183,7 +198,6 @@ public final class WasapiProcessLoopback implements AudioSource {
             }
             audioClient = ac;
 
-            // GetMixFormat
             Memory fmtOut = new Memory(Native.POINTER_SIZE);
             int rc = vtInt(ac, 8, fmtOut);
             if (rc < 0) {
@@ -246,7 +260,7 @@ public final class WasapiProcessLoopback implements AudioSource {
             Memory pQpcPosOut = new Memory(8);
             Memory pNextOut   = new Memory(4);
 
-            try (VoskEngine.Stream stream = VoskEngine.newStream()) {
+            try (VoskEngine.Stream stream = openStream()) {
                 while (running) {
                     rc = vtInt(cc, 5, pNextOut);
                     if (rc < 0) {
@@ -289,11 +303,11 @@ public final class WasapiProcessLoopback implements AudioSource {
                                 Log.info("WasapiProcessLoopback: RECOGNIZED ("
                                         + finalText.length() + " chars): "
                                         + shorten(finalText));
-                                if (tc != null) tc.sendRecognized(finalText);
+                                sendRecognized(tc, finalText);
                             } else {
                                 String partial = stream.getLastPartial();
                                 if (partial != null && !partial.isEmpty()) {
-                                    if (tc != null) tc.sendPartial(partial);
+                                    sendPartial(tc, partial);
                                 }
                             }
                         }
@@ -309,7 +323,7 @@ public final class WasapiProcessLoopback implements AudioSource {
                 String tail = stream.finish();
                 if (tail != null && !tail.isEmpty()) {
                     Log.info("WasapiProcessLoopback: RECOGNIZED (tail): " + shorten(tail));
-                    if (tc != null) tc.sendRecognized(tail);
+                    sendRecognized(tc, tail);
                 }
             }
 
@@ -346,6 +360,25 @@ public final class WasapiProcessLoopback implements AudioSource {
             running = false;
             Log.info("WasapiProcessLoopback: stopped");
         }
+    }
+
+    // ---- Хелперы: выбор движка и отправка с учётом deviceName ----
+
+    private VoskEngine.Stream openStream() throws java.io.IOException {
+        if (engine != null) return engine.createStream();   // ← было engine.newStream()
+        return VoskEngine.newStream();
+    }
+
+    private void sendRecognized(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendRecognized(text, deviceName);
+        else                    tc.sendRecognized(text);
+    }
+
+    private void sendPartial(TranscriptClient tc, String text) {
+        if (tc == null || text == null || text.isEmpty()) return;
+        if (deviceName != null) tc.sendPartial(text, deviceName);
+        else                    tc.sendPartial(text);
     }
 
     // ============================================================
@@ -606,11 +639,8 @@ public final class WasapiProcessLoopback implements AudioSource {
     }
 
     // ============================================================
-    //  Callback interfaces (COM-совместимые, stdcall через marker)
+    //  Callback interfaces (COM-совместимые, stdcall)
     // ============================================================
-    // StdCallCallback в JNA = Callback + AltCallingConvention.
-    // Объявляем напрямую, чтобы не зависеть от com.sun.jna.win32.StdCallCallback
-    // (в некоторых сборках JNA этого класса может не быть).
 
     private interface QueryInterfaceFn extends Callback, AltCallingConvention {
         int invoke(Pointer thisPtr, Pointer riid, Pointer ppv);

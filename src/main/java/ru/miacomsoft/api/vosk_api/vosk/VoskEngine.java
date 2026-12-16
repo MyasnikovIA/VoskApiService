@@ -13,41 +13,138 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Обёртка над Vosk.
+ *
+ * Два режима использования:
+ *   1. СТАТИЧЕСКИЙ «HTTP-ДВИЖОК» — один экземпляр для однократного
+ *      распознавания POST /v1/tools/asr:
+ *        VoskEngine.init(modelPath, rate);
+ *        String text = VoskEngine.transcribe(pcm);
+ *        VoskEngine.Stream s = VoskEngine.newStream(); // ← static
+ *        VoskEngine.close();
+ *
+ *   2. ЭКЗЕМПЛЯРЫ (createInstance) — для многоканального захвата звука.
+ *      Каждый экземпляр загружает СВОЮ копию модели, даже если путь
+ *      совпадает с другим экземпляром.
+ *
+ *      VoskEngine engine = VoskEngine.createInstance(modelPath, rate);
+ *      try (VoskEngine.Stream stream = engine.createStream()) { ... }
+ *      engine.closeInstance();
+ */
 public final class VoskEngine {
 
     public static final int MAX_SECONDS = 120;
 
-    private static volatile Model model;
-    private static volatile int sampleRate = Config.DEFAULT_SAMPLE_RATE;
+    // ---- Статический «HTTP-движок» ----
+    private static volatile VoskEngine httpInstance;
     private static final AtomicInteger activeRequests = new AtomicInteger();
 
-    private VoskEngine() {}
+    // ---- Экземпляр ----
+    private final Model model;
+    private final int sampleRate;
+    private final String modelPath;
+    private volatile boolean closed = false;
 
-    public static synchronized void init(String modelPath, int rate) throws IOException {
-        if (model != null) return;
+    private VoskEngine(String modelPath, int rate) throws IOException {
         Path path = Paths.get(modelPath);
         if (!Files.isDirectory(path)) {
             throw new IOException("Vosk model directory not found: " + path.toAbsolutePath());
         }
         long t0 = System.nanoTime();
         Log.info("Loading Vosk model from: " + path.toAbsolutePath());
-        model = new Model(path.toString());
-        sampleRate = rate;
+        this.model = new Model(path.toString());
+        this.sampleRate = rate;
+        this.modelPath = path.toAbsolutePath().toString();
         double sec = (System.nanoTime() - t0) / 1_000_000_000.0;
-        Log.info(String.format("Vosk model loaded in %.2f sec (sampleRate=%d)", sec, sampleRate));
+        Log.info(String.format("Vosk model loaded in %.2f sec (sampleRate=%d, path=%s)",
+                sec, sampleRate, this.modelPath));
     }
 
-    public static boolean isReady() { return model != null; }
-    public static int getSampleRate() { return sampleRate; }
-    public static int getActiveRequests() { return activeRequests.get(); }
+    // ============================================================
+    //  Статический HTTP-API (для AsrHandler / HealthHandler / Main / GuiApp)
+    // ============================================================
 
-    // ============================================================
-    //  Однократное распознавание (HTTP-эндпоинт /v1/tools/asr)
-    // ============================================================
+    public static synchronized void init(String modelPath, int rate) throws IOException {
+        if (httpInstance != null && !httpInstance.closed) return;
+        httpInstance = new VoskEngine(modelPath, rate);
+    }
+
+    public static boolean isReady() {
+        VoskEngine inst = httpInstance;
+        return inst != null && !inst.closed;
+    }
+
+    public static int getSampleRate() {
+        VoskEngine inst = httpInstance;
+        return inst == null ? Config.DEFAULT_SAMPLE_RATE : inst.sampleRate;
+    }
+
+    public static int getActiveRequests() {
+        return activeRequests.get();
+    }
 
     public static String transcribe(byte[] pcm) throws IOException {
-        Model m = model;
-        if (m == null) throw new IOException("Vosk model is not initialized");
+        VoskEngine inst = httpInstance;
+        if (inst == null || inst.closed) {
+            throw new IOException("Vosk model is not initialized");
+        }
+        return inst.transcribeInternal(pcm);
+    }
+
+    /**
+     * Статический newStream — используется в одиночном режиме
+     * (AudioSource создан с engine == null).
+     * Делегирует в httpInstance.createStream().
+     */
+    public static Stream newStream() throws IOException {
+        VoskEngine inst = httpInstance;
+        if (inst == null || inst.closed) {
+            throw new IOException("Vosk model is not initialized");
+        }
+        return inst.createStream();
+    }
+
+    public static synchronized void close() {
+        VoskEngine inst = httpInstance;
+        if (inst != null) {
+            inst.closeInstance();
+            httpInstance = null;
+        }
+    }
+
+    // ============================================================
+    //  Инстанс-API (многоканальный захват)
+    // ============================================================
+
+    /**
+     * Создать независимый экземпляр VoskEngine с СВОЕЙ копией модели.
+     */
+    public static VoskEngine createInstance(String modelPath, int rate) throws IOException {
+        return new VoskEngine(modelPath, rate);
+    }
+
+    public boolean isInstanceReady() { return !closed; }
+    public int getInstanceSampleRate() { return sampleRate; }
+    public String getModelPath() { return modelPath; }
+
+    /**
+     * Создать потоковый распознаватель В ЭТОМ экземпляре.
+     * Используется многоканальным режимом (ChannelRuntime).
+     */
+    public Stream createStream() throws IOException {
+        if (closed) throw new IOException("Vosk engine is closed");
+        if (Log.isDebugEnabled()) {
+            Log.debug("[stream] new recognizer created (" + modelPath + ")");
+        }
+        return new Stream(new Recognizer(model, sampleRate));
+    }
+
+    /**
+     * Однократное распознавание в рамках этого экземпляра.
+     */
+    public String transcribeInternal(byte[] pcm) throws IOException {
+        if (closed) throw new IOException("Vosk engine is closed");
         if (pcm == null || pcm.length < 2) return "";
 
         long maxBytes = (long) MAX_SECONDS * sampleRate * 2;
@@ -72,7 +169,7 @@ public final class VoskEngine {
         Log.info(String.format("DEBUG: Audio RMS: %.2f dB", db));
 
         activeRequests.incrementAndGet();
-        try (Recognizer recognizer = new Recognizer(m, sampleRate)) {
+        try (Recognizer recognizer = new Recognizer(model, sampleRate)) {
             recognizer.setWords(false);
 
             StringBuilder fullText = new StringBuilder();
@@ -127,8 +224,15 @@ public final class VoskEngine {
         }
     }
 
+    /** Закрыть экземпляр (освободить нативную модель). */
+    public void closeInstance() {
+        if (closed) return;
+        closed = true;
+        try { model.close(); } catch (Exception e) {}
+    }
+
     // ============================================================
-    //  Потоковое распознавание (микрофон / loopback / process-loopback)
+    //  Потоковое распознавание
     // ============================================================
 
     public static final class Stream implements AutoCloseable {
@@ -141,10 +245,6 @@ public final class VoskEngine {
             this.recognizer.setWords(false);
         }
 
-        /**
-         * Скормить кусок PCM. Возвращает partial, если он изменился, иначе null.
-         * Для полноценной работы используйте {@link #acceptAndMaybeFinal(byte[])}.
-         */
         public String accept(byte[] pcm) {
             if (pcm == null || pcm.length < 2) return null;
 
@@ -175,16 +275,6 @@ public final class VoskEngine {
             return false;
         }
 
-        /**
-         * Основной метод для источников звука (микрофон / loopback / process).
-         *
-         * Возвращает:
-         *   • финальный текст, если Vosk завершил фразу (может быть ""),
-         *   • null — если фраза ещё не завершена (partial обновлён внутри).
-         *
-         * При включённом DEBUG каждый раз, когда partial изменился,
-         * в лог пишется строка вида  [DEBUG] [partial] <текст>.
-         */
         public String acceptAndMaybeFinal(byte[] pcm) {
             if (pcm == null || pcm.length < 2) return null;
             int n = pcm.length / 2;
@@ -210,7 +300,6 @@ public final class VoskEngine {
             return null;
         }
 
-        /** Забрать финальный результат (после accept()==true). */
         public String takeFinal() {
             String res = recognizer.getResult();
             String text = extractText(res);
@@ -218,7 +307,6 @@ public final class VoskEngine {
             return text == null ? "" : text;
         }
 
-        /** Завершить сессию: вернуть последний финальный текст. */
         public String finish() {
             String res = recognizer.getFinalResult();
             String text = extractText(res);
@@ -252,16 +340,6 @@ public final class VoskEngine {
         }
     }
 
-    /** Создать потоковый распознаватель (для микрофона / loopback / process). */
-    public static Stream newStream() throws IOException {
-        Model m = model;
-        if (m == null) throw new IOException("Vosk model is not initialized");
-        if (Log.isDebugEnabled()) {
-            Log.debug("[stream] new recognizer created");
-        }
-        return new Stream(new Recognizer(m, sampleRate));
-    }
-
     // ============================================================
     //  КОСТЫЛЬ ДЛЯ WINDOWS: mojibake
     // ============================================================
@@ -288,12 +366,5 @@ public final class VoskEngine {
         } catch (Exception ignored) {}
 
         return text;
-    }
-
-    public static synchronized void close() {
-        if (model != null) {
-            try { model.close(); } catch (Exception e) {}
-            model = null;
-        }
     }
 }

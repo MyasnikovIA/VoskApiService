@@ -19,38 +19,17 @@ import java.util.Map;
 /**
  * Конфигурация сервиса «Voice input» (ASR).
  *
- * Порядок поиска config.json:
- *   1) системное свойство  -Dconfig=/abs/path/to/config.json
- *   2) первый CLI-аргумент, не начинающийся с "-"
- *   3) файл config.json рядом с .jar (или в target/classes при запуске из IDEA)
- *   4) файл ./config.json в текущем рабочем каталоге
- *   5) если нигде нет — создается config.json по умолчанию с комментариями
- *      (рядом с .jar или в корне проекта).
+ * Поддерживает два способа описания источников звука:
+ *   1. Одиночный (устаревший, но поддерживаемый):
+ *        "modelPath" / "audioDevice" / "deviceName" / "microphoneEnabled"
+ *   2. Многоканальный (карточки GUI):
+ *        "channels": [
+ *          { "modelPath": "...", "audioDevice": "...", "deviceName": "...", "enabled": true },
+ *          ...
+ *        ]
  *
- * Оверрайды через CLI (в серверном режиме):
- *   --port=8088
- *   --modelPath=/path/to/model
- *   --sampleRate=16000
- *   --apiKeys=key1,key2
- *   --maxBodyBytes=268435456
- *   --deviceName=my-pc
- *   --transcriptServerUrl=http://localhost:8080
- *   --forwardToTranscript=true
- *   --microphoneEnabled=true
- *   --serverEnabled=true
- *   --audioDevice=USB Microphone
- *   --audioDevice="mic:USB Microphone"
- *   --audioDevice="loopback:{0.0.0.00000000}.{...}"
- *   --audioDevice="process:12345"
- *   --debug=true
- *
- * Формат "audioDevice":
- *   ""                     — default MIC
- *   "mic:<name>"           — конкретный микрофон по имени микшера
- *   "loopback:<endpointId>" — весь звук с устройства воспроизведения
- *                             (только Windows, WASAPI)
- *   "process:<pid>"        — звук конкретного процесса
- *                             (только Windows 10 2004+ / build 19041+)
+ * Если массив "channels" не пуст — используется многоканальный режим
+ * (MultiChannelManager). Иначе — одиночный (как раньше).
  */
 public final class Config {
 
@@ -72,26 +51,28 @@ public final class Config {
 
     private static volatile Config INSTANCE = null;
 
-    private final int          port;
-    private final String       modelPath;
-    private final int          sampleRate;
-    private final List<String> apiKeys;
-    private final long         maxBodyBytes;
-    private final Path         sourcePath;
-    private final boolean      debug;
-    private final String       deviceName;
-    private final String       transcriptServerUrl;
-    private final boolean      forwardToTranscript;
-    private final boolean      microphoneEnabled;
-    private final boolean      serverEnabled;
-    private final String       audioDevice;
+    private final int                 port;
+    private final String              modelPath;
+    private final int                 sampleRate;
+    private final List<String>        apiKeys;
+    private final long                maxBodyBytes;
+    private final Path                sourcePath;
+    private final boolean             debug;
+    private final String              deviceName;
+    private final String              transcriptServerUrl;
+    private final boolean             forwardToTranscript;
+    private final boolean             microphoneEnabled;
+    private final boolean             serverEnabled;
+    private final String              audioDevice;
+    private final List<ChannelConfig> channels;
 
     private Config(int port, String modelPath, int sampleRate,
                    List<String> apiKeys, long maxBodyBytes,
                    Path sourcePath, boolean debug,
                    String deviceName, String transcriptServerUrl,
                    boolean forwardToTranscript, boolean microphoneEnabled,
-                   boolean serverEnabled, String audioDevice) {
+                   boolean serverEnabled, String audioDevice,
+                   List<ChannelConfig> channels) {
         this.port = port;
         this.modelPath = modelPath;
         this.sampleRate = sampleRate;
@@ -105,21 +86,37 @@ public final class Config {
         this.microphoneEnabled = microphoneEnabled;
         this.serverEnabled = serverEnabled;
         this.audioDevice = audioDevice;
+        this.channels = Collections.unmodifiableList(
+                channels == null ? new ArrayList<>() : new ArrayList<>(channels));
     }
 
-    /** Публичная фабрика — используется GUI при сохранении. */
+    /** Старая фабрика (без channels) — совместимость. */
     public static Config create(int port, String modelPath, int sampleRate,
                                 List<String> apiKeys, long maxBodyBytes,
                                 Path sourcePath, boolean debug,
                                 String deviceName, String transcriptServerUrl,
                                 boolean forwardToTranscript, boolean microphoneEnabled,
                                 boolean serverEnabled, String audioDevice) {
-        return new Config(port, modelPath, sampleRate, apiKeys, maxBodyBytes,
+        return create(port, modelPath, sampleRate, apiKeys, maxBodyBytes,
                 sourcePath, debug, deviceName, transcriptServerUrl,
-                forwardToTranscript, microphoneEnabled, serverEnabled, audioDevice);
+                forwardToTranscript, microphoneEnabled, serverEnabled, audioDevice,
+                null);
     }
 
-    /** Заменить текущий INSTANCE (используется GUI). */
+    /** Новая фабрика с channels (используется GUI). */
+    public static Config create(int port, String modelPath, int sampleRate,
+                                List<String> apiKeys, long maxBodyBytes,
+                                Path sourcePath, boolean debug,
+                                String deviceName, String transcriptServerUrl,
+                                boolean forwardToTranscript, boolean microphoneEnabled,
+                                boolean serverEnabled, String audioDevice,
+                                List<ChannelConfig> channels) {
+        return new Config(port, modelPath, sampleRate, apiKeys, maxBodyBytes,
+                sourcePath, debug, deviceName, transcriptServerUrl,
+                forwardToTranscript, microphoneEnabled, serverEnabled, audioDevice,
+                channels);
+    }
+
     public static synchronized void set(Config c) {
         INSTANCE = c;
         if (c != null) {
@@ -223,7 +220,30 @@ public final class Config {
         boolean serverEnabled       = obj.optBoolean("serverEnabled", true);
         String  audioDevice         = obj.optString("audioDevice", "").trim();
 
-        // 5. Применяем CLI-оверрайды (переопределяют config.json)
+        // ---- Многоканальные карточки ----
+        List<ChannelConfig> channels = new ArrayList<>();
+        JSONArray channelsArr = obj.optJSONArray("channels");
+        if (channelsArr != null) {
+            for (int i = 0; i < channelsArr.length(); i++) {
+                JSONObject cObj = channelsArr.optJSONObject(i);
+                if (cObj == null) continue;
+
+                String cModel = cObj.optString("modelPath", "").trim();
+                if (cModel.isEmpty()) cModel = modelPath;
+
+                String cAudio = cObj.optString("audioDevice", "").trim();
+
+                String cName = cObj.optString("deviceName", "").trim();
+                if (cName.isEmpty()) cName = deviceName + "-ch" + (i + 1);
+                cName = sanitizeDeviceName(cName);
+
+                boolean cEnabled = cObj.optBoolean("enabled", true);
+
+                channels.add(new ChannelConfig(cModel, cAudio, cName, cEnabled));
+            }
+        }
+
+        // Применяем CLI-оверрайды
         if (!overrides.isEmpty()) {
             Log.info("Applying CLI overrides (" + overrides.size() + "): " + overrides.keySet());
 
@@ -279,10 +299,12 @@ public final class Config {
                 port, modelPath, sampleRate, apiKeys, maxBodyBytes,
                 path.toAbsolutePath(), debug,
                 deviceName, transcriptServerUrl,
-                forwardToTranscript, microphoneEnabled, serverEnabled, audioDevice);
+                forwardToTranscript, microphoneEnabled, serverEnabled, audioDevice,
+                channels);
         Log.setDebug(debug);
 
-        Log.info("Config loaded from: " + path.toAbsolutePath());
+        Log.info("Config loaded from: " + path.toAbsolutePath()
+                + " (channels=" + channels.size() + ")");
     }
 
     // ============================================================
@@ -315,6 +337,18 @@ public final class Config {
         obj.put("serverEnabled", serverEnabled);
         obj.put("audioDevice", audioDevice);
         obj.put("debug", debug);
+
+        JSONArray chArr = new JSONArray();
+        for (ChannelConfig c : channels) {
+            JSONObject co = new JSONObject();
+            co.put("modelPath", c.modelPath);
+            co.put("audioDevice", c.audioDevice);
+            co.put("deviceName", c.deviceName);
+            co.put("enabled", c.enabled);
+            chArr.put(co);
+        }
+        obj.put("channels", chArr);
+
         return obj.toString(2);
     }
 
@@ -417,7 +451,8 @@ public final class Config {
                 false,
                 false,
                 true,
-                ""
+                "",
+                List.of()
         );
     }
 
@@ -525,12 +560,8 @@ public final class Config {
                 + "    \"port\": " + DEFAULT_PORT + ",\n"
                 + "\n"
                 + "    // ============================================================\n"
-                + "    //  Vosk: каталог с моделью\n"
+                + "    //  Vosk: каталог с моделью (одиночный режим)\n"
                 + "    // ============================================================\n"
-                + "    // Примеры моделей:\n"
-                + "    //   " + MODEL_SUGGESTIONS[0] + "\n"
-                + "    //   " + MODEL_SUGGESTIONS[1] + "\n"
-                + "    //   " + MODEL_SUGGESTIONS[2] + "\n"
                 + "    \"modelPath\": " + qModel + ",\n"
                 + "\n"
                 + "    \"sampleRate\": " + DEFAULT_SAMPLE_RATE + ",\n"
@@ -544,45 +575,45 @@ public final class Config {
                 + "    // ============================================================\n"
                 + "    //  Интеграция с сервером стенографа (Server_message)\n"
                 + "    // ============================================================\n"
-                + "    // Имя «устройства» — идентификатор этого экземпляра сервиса.\n"
-                + "    // Используется в сообщениях вида [RECOGNIZED][<deviceName>]text.\n"
                 + "    \"deviceName\": " + qDeviceName + ",\n"
-                + "\n"
-                + "    // URL сервера стенографа. Формат: http://host:port\n"
                 + "    \"transcriptServerUrl\": " + qTranscriptUrl + ",\n"
-                + "\n"
-                + "    // Пересылать ли результат POST /v1/tools/asr на TranscriptServer.\n"
                 + "    \"forwardToTranscript\": false,\n"
-                + "\n"
-                + "    // Захватывать ли звук с audioDevice (потоковое распознавание).\n"
                 + "    \"microphoneEnabled\": false,\n"
-                + "\n"
-                + "    // Запускать ли HTTP-сервер /v1/tools/asr (в GUI-режиме — галочка).\n"
                 + "    \"serverEnabled\": true,\n"
                 + "\n"
                 + "    // ============================================================\n"
-                + "    //  Источник звука (audioDevice)\n"
+                + "    //  Источник звука (одиночный режим)\n"
                 + "    // ============================================================\n"
-                + "    // Форматы:\n"
-                + "    //   \"\"                      — микрофон по умолчанию\n"
-                + "    //   \"mic:<name>\"            — конкретный микрофон / Stereo Mix / Monitor of ...\n"
-                + "    //   \"loopback:<endpointId>\" — весь звук с устройства воспроизведения\n"
-                + "    //                             (только Windows, WASAPI)\n"
-                + "    //   \"process:<pid>\"         — звук конкретного процесса\n"
-                + "    //                             (только Windows 10 2004+ / build 19041+,\n"
-                + "    //                              Application Loopback API)\n"
-                + "    //\n"
-                + "    // На Linux/macOS: только MIC (для системного звука используйте\n"
-                + "    // 'Monitor of ...' в PulseAudio/PipeWire или BlackHole в macOS —\n"
-                + "    // они появятся в списке как обычные MIC-устройства).\n"
-                + "    // На Windows < 2004: доступны MIC и LOOPBACK; process-loopback недоступен.\n"
-                + "    //\n"
-                + "    // Примеры:\n"
-                + "    //   \"audioDevice\": \"\"\n"
-                + "    //   \"audioDevice\": \"mic:Микрофон (USB Audio Device)\"\n"
-                + "    //   \"audioDevice\": \"loopback:{0.0.0.00000000}.{75782296-...}\"\n"
-                + "    //   \"audioDevice\": \"process:12345\"\n"
+                + "    // \"\"                      — микрофон по умолчанию\n"
+                + "    // \"mic:<name>\"            — конкретный микрофон / Stereo Mix / Monitor of ...\n"
+                + "    // \"loopback:<endpointId>\" — весь звук с устройства воспроизведения (Windows)\n"
+                + "    // \"process:<pid>\"         — звук конкретного процесса (Windows 10 2004+)\n"
                 + "    \"audioDevice\": \"\",\n"
+                + "\n"
+                + "    // ============================================================\n"
+                + "    //  Многоканальный режим: карточки источников звука\n"
+                + "    // ============================================================\n"
+                + "    // Каждый элемент массива — отдельный канал со своей моделью Vosk\n"
+                + "    // (модель грузится отдельно для каждого канала), своим источником\n"
+                + "    // звука и своим именем для отправки на TranscriptServer.\n"
+                + "    // Если массив пуст — используется одиночный режим выше.\n"
+                + "    //\n"
+                + "    // Пример:\n"
+                + "    // \"channels\": [\n"
+                + "    //   {\n"
+                + "    //     \"modelPath\": \"C:/models/vosk-model-ru-0.10\",\n"
+                + "    //     \"audioDevice\": \"mic:Микрофон (USB Audio Device)\",\n"
+                + "    //     \"deviceName\": \"room-1-mic\",\n"
+                + "    //     \"enabled\": true\n"
+                + "    //   },\n"
+                + "    //   {\n"
+                + "    //     \"modelPath\": \"C:/models/vosk-model-ru-0.10\",\n"
+                + "    //     \"audioDevice\": \"loopback:{0.0.0.00000000}.{...}\",\n"
+                + "    //     \"deviceName\": \"room-1-system\",\n"
+                + "    //     \"enabled\": true\n"
+                + "    //   }\n"
+                + "    // ],\n"
+                + "    \"channels\": [],\n"
                 + "\n"
                 + "    // Печатать DEBUG-сообщения.\n"
                 + "    \"debug\": false\n"
@@ -606,6 +637,15 @@ public final class Config {
     public boolean      isMicrophoneEnabled()    { return microphoneEnabled; }
     public boolean      isServerEnabled()        { return serverEnabled; }
     public String       getAudioDevice()         { return audioDevice; }
+    public List<ChannelConfig> getChannels()     { return channels; }
+
+    /** true, если в конфиге есть хотя бы одна включённая карточка канала. */
+    public boolean hasEnabledChannels() {
+        for (ChannelConfig c : channels) {
+            if (c != null && c.enabled) return true;
+        }
+        return false;
+    }
 
     @Override
     public String toString() {
@@ -623,6 +663,7 @@ public final class Config {
                 ", microphoneEnabled=" + microphoneEnabled +
                 ", serverEnabled=" + serverEnabled +
                 ", audioDevice='" + audioDevice + '\'' +
+                ", channels=" + channels.size() +
                 '}';
     }
 }

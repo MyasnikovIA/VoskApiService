@@ -20,41 +20,44 @@ import java.util.concurrent.atomic.AtomicLong;
  *   [PARTIAL][<deviceName>]<text>
  *   [RECOGNIZED][<deviceName>]<text>
  *
+ * ВАЖНО (многоканальный режим):
+ *   • Один TranscriptClient обслуживает ВСЕ каналы (одна очередь + один
+ *     HTTP-воркер).
+ *   • deviceName передаётся НА УРОВНЕ СООБЩЕНИЯ — каждый канал шлёт под
+ *     своим именем:
+ *        tc.sendRecognized(text, "room-1");
+ *        tc.sendRecognized(text, "room-2");
+ *   • Старые методы без deviceName используют defaultDeviceName,
+ *     заданный при init(...) — для одиночного режима и AsrHandler.
+ *
  * Тело запроса — URL-encoded (application/x-www-form-urlencoded),
- * метод POST, путь "/" (см. TranscriptServer.createContext("/", ...)).
+ * метод POST, путь "/".
  *
  * Отправка асинхронная: сообщения кладутся в ограниченную очередь
  * (BlockingQueue), отдельный поток-демон вычитывает и шлёт по HTTP.
- * Это нужно, чтобы вызов из обработчика HTTP-запроса (AsrHandler) или
- * из потока микрофона не блокировался на сетевых задержках.
- *
- * При переполнении очереди PARTIAL-сообщения вытесняются (они
- * перезаписываются в проекте 2), а RECOGNIZED — не теряются,
- * пока есть место; если очередь совсем забита — RECOGNIZED тоже
- * отбрасывается с предупреждением в лог.
  */
 public final class TranscriptClient {
 
     public enum Kind { PARTIAL, RECOGNIZED }
 
-    private static final int  QUEUE_CAPACITY   = 512;
+    private static final int  QUEUE_CAPACITY   = 1024;
     private static final int  CONNECT_TIMEOUT  = 3000;   // ms
     private static final int  READ_TIMEOUT     = 3000;   // ms
     private static final long RETRY_DELAY_MS   = 500;    // ms
 
     private static volatile TranscriptClient INSTANCE = null;
 
-    private final String baseUrl;        // http://host:port
-    private final String deviceName;     // имя «устройства» / клиента
+    private final String baseUrl;              // http://host:port
+    private final String defaultDeviceName;    // для старых методов без имени
     private final BlockingQueue<Msg> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
     private final Thread worker;
     private final AtomicLong sentOk     = new AtomicLong();
     private final AtomicLong sentFailed = new AtomicLong();
     private volatile boolean running = true;
 
-    private TranscriptClient(String baseUrl, String deviceName) {
+    private TranscriptClient(String baseUrl, String defaultDeviceName) {
         this.baseUrl = baseUrl;
-        this.deviceName = deviceName;
+        this.defaultDeviceName = defaultDeviceName == null ? "" : defaultDeviceName;
         this.worker = new Thread(this::runLoop, "transcript-client-worker");
         this.worker.setDaemon(true);
         this.worker.start();
@@ -65,7 +68,8 @@ public final class TranscriptClient {
             return INSTANCE;
         }
         INSTANCE = new TranscriptClient(baseUrl, deviceName);
-        Log.info("TranscriptClient initialized → " + baseUrl + " (deviceName='" + deviceName + "')");
+        Log.info("TranscriptClient initialized → " + baseUrl
+                + " (defaultDeviceName='" + deviceName + "')");
         return INSTANCE;
     }
 
@@ -82,34 +86,47 @@ public final class TranscriptClient {
         }
     }
 
-    public String getDeviceName() { return deviceName; }
-    public String getBaseUrl()    { return baseUrl; }
-    public long   getSentOk()     { return sentOk.get(); }
-    public long   getSentFailed() { return sentFailed.get(); }
+    public String getDeviceName()    { return defaultDeviceName; }
+    public String getBaseUrl()       { return baseUrl; }
+    public long   getSentOk()        { return sentOk.get(); }
+    public long   getSentFailed()    { return sentFailed.get(); }
 
     // ------------------------------------------------------------
     //  Публичное API
     // ------------------------------------------------------------
 
-    /** Отправить PARTIAL-сообщение (не блокирует). */
+    /** Отправить PARTIAL под defaultDeviceName. */
     public void sendPartial(String text) {
-        enqueue(Kind.PARTIAL, text);
+        sendPartial(text, defaultDeviceName);
     }
 
-    /** Отправить RECOGNIZED-сообщение (не блокирует). */
+    /** Отправить PARTIAL под указанным deviceName (многоканальный режим). */
+    public void sendPartial(String text, String deviceName) {
+        enqueue(Kind.PARTIAL, text, deviceName);
+    }
+
+    /** Отправить RECOGNIZED под defaultDeviceName. */
     public void sendRecognized(String text) {
-        enqueue(Kind.RECOGNIZED, text);
+        sendRecognized(text, defaultDeviceName);
     }
 
-    private void enqueue(Kind kind, String text) {
+    /** Отправить RECOGNIZED под указанным deviceName (многоканальный режим). */
+    public void sendRecognized(String text, String deviceName) {
+        enqueue(Kind.RECOGNIZED, text, deviceName);
+    }
+
+    private void enqueue(Kind kind, String text, String deviceName) {
         if (text == null) return;
         text = text.trim();
         if (text.isEmpty()) return;
 
+        String name = (deviceName == null || deviceName.isBlank())
+                ? defaultDeviceName
+                : deviceName;
+
         // Для PARTIAL: если очередь забита — выкидываем самый старый PARTIAL,
         // чтобы освободить место (RECOGNIZED не трогаем).
         if (kind == Kind.PARTIAL && queue.remainingCapacity() == 0) {
-            // Пробуем убрать один PARTIAL из очереди
             Msg toRemove = null;
             for (Msg m : queue) {
                 if (m.kind == Kind.PARTIAL) {
@@ -122,10 +139,10 @@ public final class TranscriptClient {
             }
         }
 
-        boolean offered = queue.offer(new Msg(kind, text));
+        boolean offered = queue.offer(new Msg(kind, text, name));
         if (!offered) {
-            // Очередь всё ещё забита (все RECOGNIZED?) — отбрасываем.
-            Log.warn("TranscriptClient: queue full, dropping " + kind + " (" + text.length() + " chars)");
+            Log.warn("TranscriptClient: queue full, dropping " + kind
+                    + " [" + name + "] (" + text.length() + " chars)");
             sentFailed.incrementAndGet();
         }
     }
@@ -184,13 +201,15 @@ public final class TranscriptClient {
                 if (code >= 200 && code < 300) {
                     sentOk.incrementAndGet();
                     Log.debug("TranscriptClient: sent " + m.kind
-                            + " (" + m.text.length() + " chars) → HTTP " + code);
+                            + " [" + m.deviceName + "] (" + m.text.length()
+                            + " chars) → HTTP " + code);
                     return;
                 }
-                Log.warn("TranscriptClient: HTTP " + code + " on attempt " + attempt);
+                Log.warn("TranscriptClient: HTTP " + code + " on attempt " + attempt
+                        + " [" + m.deviceName + "]");
             } catch (IOException e) {
                 Log.warn("TranscriptClient: IO error on attempt " + attempt
-                        + ": " + e.getMessage());
+                        + " [" + m.deviceName + "]: " + e.getMessage());
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -211,19 +230,19 @@ public final class TranscriptClient {
 
     private String formatPayload(Msg m) {
         // Формат: [PREFIX][deviceName]text
-        // PREFIX = PARTIAL | RECOGNIZED
         String prefix = m.kind == Kind.PARTIAL ? "PARTIAL" : "RECOGNIZED";
-        // deviceName уже санитизирован в Config, но на всякий случай уберём скобки.
-        String name = deviceName.replace('[', '_').replace(']', '_');
+        String name = m.deviceName.replace('[', '_').replace(']', '_');
         return "[" + prefix + "][" + name + "]" + m.text;
     }
 
     private static final class Msg {
-        final Kind kind;
+        final Kind   kind;
         final String text;
-        Msg(Kind kind, String text) {
+        final String deviceName;
+        Msg(Kind kind, String text, String deviceName) {
             this.kind = kind;
             this.text = text;
+            this.deviceName = deviceName;
         }
     }
 }
