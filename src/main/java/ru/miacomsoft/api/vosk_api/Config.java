@@ -39,7 +39,18 @@ import java.util.Map;
  *   --microphoneEnabled=true
  *   --serverEnabled=true
  *   --audioDevice=USB Microphone
+ *   --audioDevice="mic:USB Microphone"
+ *   --audioDevice="loopback:{0.0.0.00000000}.{...}"
+ *   --audioDevice="process:12345"
  *   --debug=true
+ *
+ * Формат "audioDevice":
+ *   ""                     — default MIC
+ *   "mic:<name>"           — конкретный микрофон по имени микшера
+ *   "loopback:<endpointId>" — весь звук с устройства воспроизведения
+ *                             (только Windows, WASAPI)
+ *   "process:<pid>"        — звук конкретного процесса
+ *                             (только Windows 10 2004+ / build 19041+)
  */
 public final class Config {
 
@@ -129,13 +140,9 @@ public final class Config {
     // ============================================================
 
     public static synchronized void load(String[] args) throws IOException {
-        // 1. Парсим CLI-оверрайды (--key=value)
         Map<String, String> overrides = parseOverrides(args);
-
-        // 2. Пытаемся найти существующий файл
         Path path = findConfigPath(args);
 
-        // 3. Если не нашли — создаем по умолчанию
         if (path == null) {
             path = chooseDefaultPath();
             Path abs = path.toAbsolutePath();
@@ -151,7 +158,6 @@ public final class Config {
             }
         }
 
-        // 4. Читаем и парсим
         String raw = Files.readString(path, StandardCharsets.UTF_8);
         String json = stripJsonComments(raw);
 
@@ -283,10 +289,6 @@ public final class Config {
     //  Сохранение
     // ============================================================
 
-    /**
-     * Сохранить текущий конфиг в файл (в sourcePath, или в путь по умолчанию,
-     * если sourcePath == null).
-     */
     public void save() throws IOException {
         Path target = sourcePath;
         if (target == null) {
@@ -299,7 +301,6 @@ public final class Config {
         Log.info("Config saved to: " + abs);
     }
 
-    /** JSON-представление конфига (без комментариев — для save()). */
     private String toJsonString() {
         JSONObject obj = new JSONObject();
         obj.put("port", port);
@@ -363,24 +364,20 @@ public final class Config {
     // ============================================================
 
     private static Path findConfigPath(String[] args) {
-        // 1) -Dconfig
         String sysProp = System.getProperty("config");
         if (sysProp != null && !sysProp.isBlank()) {
             return Paths.get(sysProp.trim());
         }
-        // 2) первый не-dash CLI аргумент (позиционный путь к конфигу)
         if (args != null) {
             for (String a : args) {
                 if (a == null || a.isBlank() || a.startsWith("-")) continue;
                 return Paths.get(a.trim());
             }
         }
-        // 3) рядом с .jar / в target/classes
         Path jarConfig = jarDir().resolve("config.json");
         if (Files.isRegularFile(jarConfig)) {
             return jarConfig;
         }
-        // 4) в текущем рабочем каталоге
         Path cwdConfig = Paths.get("config.json");
         if (Files.isRegularFile(cwdConfig)) {
             return cwdConfig;
@@ -518,9 +515,6 @@ public final class Config {
 
     private static String defaultConfigContent() {
         String qModel       = JSONObject.quote(DEFAULT_MODEL_PATH);
-        String qSuggest1    = JSONObject.quote(MODEL_SUGGESTIONS[0]);
-        String qSuggest2    = JSONObject.quote(MODEL_SUGGESTIONS[1]);
-        String qSuggest3    = JSONObject.quote(MODEL_SUGGESTIONS[2]);
         String qDeviceName  = JSONObject.quote(DEFAULT_DEVICE_NAME);
         String qTranscriptUrl = JSONObject.quote(DEFAULT_TRANSCRIPT_SERVER_URL);
 
@@ -560,13 +554,34 @@ public final class Config {
                 + "    // Пересылать ли результат POST /v1/tools/asr на TranscriptServer.\n"
                 + "    \"forwardToTranscript\": false,\n"
                 + "\n"
-                + "    // Захватывать ли микрофон на этой машине (потоковое распознавание).\n"
+                + "    // Захватывать ли звук с audioDevice (потоковое распознавание).\n"
                 + "    \"microphoneEnabled\": false,\n"
                 + "\n"
                 + "    // Запускать ли HTTP-сервер /v1/tools/asr (в GUI-режиме — галочка).\n"
                 + "    \"serverEnabled\": true,\n"
                 + "\n"
-                + "    // Имя входного аудиоустройства. Пустая строка = устройство по умолчанию.\n"
+                + "    // ============================================================\n"
+                + "    //  Источник звука (audioDevice)\n"
+                + "    // ============================================================\n"
+                + "    // Форматы:\n"
+                + "    //   \"\"                      — микрофон по умолчанию\n"
+                + "    //   \"mic:<name>\"            — конкретный микрофон / Stereo Mix / Monitor of ...\n"
+                + "    //   \"loopback:<endpointId>\" — весь звук с устройства воспроизведения\n"
+                + "    //                             (только Windows, WASAPI)\n"
+                + "    //   \"process:<pid>\"         — звук конкретного процесса\n"
+                + "    //                             (только Windows 10 2004+ / build 19041+,\n"
+                + "    //                              Application Loopback API)\n"
+                + "    //\n"
+                + "    // На Linux/macOS: только MIC (для системного звука используйте\n"
+                + "    // 'Monitor of ...' в PulseAudio/PipeWire или BlackHole в macOS —\n"
+                + "    // они появятся в списке как обычные MIC-устройства).\n"
+                + "    // На Windows < 2004: доступны MIC и LOOPBACK; process-loopback недоступен.\n"
+                + "    //\n"
+                + "    // Примеры:\n"
+                + "    //   \"audioDevice\": \"\"\n"
+                + "    //   \"audioDevice\": \"mic:Микрофон (USB Audio Device)\"\n"
+                + "    //   \"audioDevice\": \"loopback:{0.0.0.00000000}.{75782296-...}\"\n"
+                + "    //   \"audioDevice\": \"process:12345\"\n"
                 + "    \"audioDevice\": \"\",\n"
                 + "\n"
                 + "    // Печатать DEBUG-сообщения.\n"

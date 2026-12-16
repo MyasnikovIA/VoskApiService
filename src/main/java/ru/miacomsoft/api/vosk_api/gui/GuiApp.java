@@ -5,6 +5,7 @@ import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
 import ru.miacomsoft.api.vosk_api.device.AudioDeviceEntry;
 import ru.miacomsoft.api.vosk_api.device.AudioSource;
 import ru.miacomsoft.api.vosk_api.device.AudioSources;
+import ru.miacomsoft.api.vosk_api.device.WindowsVersion;
 import ru.miacomsoft.api.vosk_api.server.ServerManager;
 import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 
@@ -21,18 +22,15 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * GUI-режим приложения (запускается, когда нет аргументов командной строки).
  *
- * Позволяет:
- *   1) выбрать путь к модели Vosk;
- *   2) выбрать источник звука: микрофон (MIC) или системный звук (LOOPBACK);
- *   3) указать имя устройства (deviceName — имя «автора» сообщений);
- *   4) указать адрес TranscriptServer (куда слать сообщения);
- *   5) включить/выключить HTTP-сервер /v1/tools/asr;
- *   6) сохранить всё в config.json;
- *   7) запустить/остановить сервис.
+ * Модель Vosk загружается в фоне сразу при старте GUI и перезагружается
+ * при изменении пути. Если пользователь нажал «Запустить» во время
+ * загрузки — сервис стартует автоматически после её окончания.
  */
 public final class GuiApp extends JFrame {
 
@@ -59,13 +57,29 @@ public final class GuiApp extends JFrame {
     private JLabel statusLabel;
     private JLabel modelInfoLabel;
     private JLabel serverInfoLabel;
+    private JLabel platformInfoLabel;
 
     // ---- Runtime ----
     private ServerManager serverManager;
     private AudioSource audioSource;
     private boolean running = false;
-    /** Путь модели, реально загруженной в VoskEngine (null = не загружена). */
-    private String loadedModelPath = null;
+
+    // ---- Модель ----
+    private volatile String loadedModelPath = null;      // путь реально загруженной модели
+    private volatile boolean modelLoading = false;       // идёт фоновая загрузка
+    private volatile String pendingModelRequest = null;  // последний запрошенный путь
+    private volatile String lastModelLoadError = null;   // последняя ошибка загрузки
+    private volatile boolean startRequestedWhileLoading = false;
+
+    /** Один поток для всех операций с VoskEngine — исключает гонки. */
+    private final ExecutorService modelExecutor =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "model-loader");
+                t.setDaemon(true);
+                return t;
+            });
+    private final Object modelLock = new Object();
+    private javax.swing.Timer modelDebounceTimer;
 
     public GuiApp() {
         initUI();
@@ -80,12 +94,19 @@ public final class GuiApp extends JFrame {
                 if (cfg != null) {
                     try { cfg.save(); } catch (IOException ignored) {}
                 }
+                try { modelExecutor.shutdownNow(); } catch (Exception ignored) {}
                 TranscriptClient.close();
                 VoskEngine.close();
                 dispose();
                 System.exit(0);
             }
         });
+
+        // ---- Автозагрузка модели при старте GUI ----
+        String initialPath = modelPathField.getText().trim();
+        if (isValidModelPath(initialPath)) {
+            requestModelLoad(initialPath, false);
+        }
     }
 
     // ============================================================
@@ -95,7 +116,7 @@ public final class GuiApp extends JFrame {
     private void initUI() {
         setTitle("VoskApiService — панель управления");
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-        setSize(800, 680);
+        setSize(820, 720);
         setLocationRelativeTo(null);
         setLayout(new BorderLayout(10, 10));
 
@@ -126,9 +147,9 @@ public final class GuiApp extends JFrame {
 
         modelPathField = new JTextField();
         modelPathField.getDocument().addDocumentListener(new DocumentListener() {
-            @Override public void insertUpdate(DocumentEvent e)  { updateModelInfo(); }
-            @Override public void removeUpdate(DocumentEvent e)  { updateModelInfo(); }
-            @Override public void changedUpdate(DocumentEvent e) { updateModelInfo(); }
+            @Override public void insertUpdate(DocumentEvent e)  { onModelPathChanged(); }
+            @Override public void removeUpdate(DocumentEvent e)  { onModelPathChanged(); }
+            @Override public void changedUpdate(DocumentEvent e) { onModelPathChanged(); }
         });
 
         browseModelButton = new JButton("Обзор...");
@@ -147,21 +168,23 @@ public final class GuiApp extends JFrame {
         return p;
     }
 
+    private void onModelPathChanged() {
+        updateModelInfo();
+        scheduleModelReloadDebounced();
+    }
+
     private JPanel buildAudioPanel() {
         JPanel p = new JPanel(new GridBagLayout());
-        p.setBorder(new TitledBorder("Источник звука (микрофон или системный звук)"));
+        p.setBorder(new TitledBorder("Источник звука"));
         GridBagConstraints c = new GridBagConstraints();
         c.insets = new Insets(3, 3, 3, 3);
         c.anchor = GridBagConstraints.WEST;
 
-        // Устройство
         c.gridx = 0; c.gridy = 0; c.weightx = 0;
         p.add(new JLabel("Устройство:"), c);
 
         c.gridx = 1; c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         audioDeviceCombo = new JComboBox<>();
-        // Рендерер: показывает displayLabel() (AudioDeviceEntry.toString() уже
-        // возвращает [MIC] ... / [LOOPBACK] ... / "(по умолчанию — микрофон)")
         audioDeviceCombo.setRenderer(new DefaultListCellRenderer() {
             @Override
             public Component getListCellRendererComponent(
@@ -181,25 +204,47 @@ public final class GuiApp extends JFrame {
         c.gridx = 2; c.weightx = 0; c.fill = GridBagConstraints.NONE;
         refreshDevicesButton = new JButton("↻");
         refreshDevicesButton.setToolTipText(
-                "Обновить список устройств (микрофоны и устройства воспроизведения для loopback)");
+                "Обновить список источников (микрофоны, loopback, процессы)");
         refreshDevicesButton.addActionListener(e -> refreshAudioDevices());
         p.add(refreshDevicesButton, c);
 
-        // Подсказка про loopback
         c.gridx = 0; c.gridy = 1; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
+        platformInfoLabel = new JLabel(buildPlatformInfoText());
+        platformInfoLabel.setFont(platformInfoLabel.getFont().deriveFont(Font.PLAIN, 11f));
+        platformInfoLabel.setForeground(new Color(60, 60, 60));
+        p.add(platformInfoLabel, c);
+
+        c.gridx = 0; c.gridy = 2; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
         JLabel hint = new JLabel(
-                "LOOPBACK — это системный звук (наушники/динамики), захватывается через WASAPI без Stereo Mix.");
+                "[MIC] — микрофон / Stereo Mix / Monitor; "
+                        + "[LOOPBACK] — весь звук с наушников/динамиков; "
+                        + "[PROCESS] — звук конкретной программы (Windows 10 2004+).");
         hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 11f));
         hint.setForeground(Color.GRAY);
         p.add(hint, c);
 
-        // Микрофон вкл/выкл
-        c.gridx = 0; c.gridy = 2; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
+        c.gridx = 0; c.gridy = 3; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
         microphoneEnabledCheck = new JCheckBox(
                 "Захватывать звук с выбранного источника (потоковое распознавание)");
         p.add(microphoneEnabledCheck, c);
 
         return p;
+    }
+
+    private String buildPlatformInfoText() {
+        if (!WindowsVersion.isWindows()) {
+            String osName = System.getProperty("os.name", "?");
+            return "⚠ ОС: " + osName
+                    + " — доступны только [MIC] (включая Monitor of … / BlackHole); "
+                    + "WASAPI loopback и process-loopback недоступны.";
+        }
+        int build = WindowsVersion.getBuildNumber();
+        if (WindowsVersion.supportsProcessLoopback()) {
+            return "✓ Windows (build " + build + ") — доступны MIC, LOOPBACK и PROCESS.";
+        }
+        return "⚠ Windows (build " + build + ") — доступны MIC и LOOPBACK; "
+                + "PROCESS требует Windows 10 2004+ (build "
+                + WindowsVersion.MIN_BUILD_PROCESS_LOOPBACK + "+).";
     }
 
     private JPanel buildTranscriptPanel() {
@@ -334,21 +379,29 @@ public final class GuiApp extends JFrame {
         apiKeysField.setText(String.join(",", cfg.getApiKeys()));
         debugCheck.setSelected(cfg.isDebug());
 
-        // ---- Выбор источника звука ----
         String audioCfg = cfg.getAudioDevice();
         List<AudioDeviceEntry> all = collectComboEntries();
         AudioDeviceEntry resolved = AudioSources.resolve(all, audioCfg);
         if (resolved != null) {
-            // Если конфиг указывает на loopback-устройство, которого сейчас нет
-            // в системе — добавим его в combo (с id как именем), чтобы не потерять.
             String resolvedCfg = resolved.toConfigString();
             if (audioCfg != null && !audioCfg.isBlank()
-                    && !audioCfg.equals(resolvedCfg)
-                    && audioCfg.startsWith("loopback:")) {
-                AudioDeviceEntry missing = AudioDeviceEntry.fromConfigString(
-                        audioCfg, audioCfg.substring("loopback:".length()));
-                audioDeviceCombo.addItem(missing);
-                resolved = missing;
+                    && !audioCfg.equals(resolvedCfg)) {
+                if (audioCfg.startsWith("loopback:")) {
+                    AudioDeviceEntry missing = AudioDeviceEntry.fromConfigString(
+                            audioCfg, audioCfg.substring("loopback:".length())
+                                    + " (не найдено)");
+                    audioDeviceCombo.addItem(missing);
+                    resolved = missing;
+                } else if (audioCfg.startsWith("process:")) {
+                    String pid = audioCfg.substring("process:".length());
+                    String suffix = WindowsVersion.supportsProcessLoopback()
+                            ? " (процесс не найден)"
+                            : " (не поддерживается ОС)";
+                    AudioDeviceEntry missing = AudioDeviceEntry.fromConfigString(
+                            audioCfg, "PID " + pid + suffix);
+                    audioDeviceCombo.addItem(missing);
+                    resolved = missing;
+                }
             }
             audioDeviceCombo.setSelectedItem(resolved);
         }
@@ -377,10 +430,6 @@ public final class GuiApp extends JFrame {
         }
     }
 
-    /**
-     * Собрать актуальный список источников (MIC + LOOPBACK) и обновить combo.
-     * Сохраняет текущий выбор по config-строке (а не по объекту — объекты новые).
-     */
     private void refreshAudioDevices() {
         String prevCfg = "";
         Object sel = audioDeviceCombo.getSelectedItem();
@@ -394,7 +443,6 @@ public final class GuiApp extends JFrame {
             audioDeviceCombo.addItem(e);
         }
 
-        // Восстановить выбор
         AudioDeviceEntry resolved = AudioSources.resolve(all, prevCfg);
         if (resolved != null) {
             audioDeviceCombo.setSelectedItem(resolved);
@@ -403,10 +451,6 @@ public final class GuiApp extends JFrame {
         }
     }
 
-    /**
-     * Собрать записи для combo: default + MIC + LOOPBACK.
-     * Использует AudioSources.listAll().
-     */
     private List<AudioDeviceEntry> collectComboEntries() {
         try {
             return AudioSources.listAll();
@@ -416,6 +460,142 @@ public final class GuiApp extends JFrame {
             fallback.add(new AudioDeviceEntry("", "", AudioDeviceEntry.Type.MIC));
             return fallback;
         }
+    }
+
+    // ============================================================
+    //  Модель: проверка, фоновая загрузка, debounce
+    // ============================================================
+
+    private boolean isValidModelPath(String path) {
+        if (path == null || path.isBlank()) return false;
+        try {
+            Path p = Paths.get(path);
+            if (!Files.exists(p) || !Files.isDirectory(p)) return false;
+            return Files.exists(p.resolve("am.conf"))
+                    || Files.exists(p.resolve("conf"))
+                    || Files.exists(p.resolve("graph"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private int getEffectiveSampleRate() {
+        try { return Config.get().getSampleRate(); }
+        catch (Exception e) { return Config.DEFAULT_SAMPLE_RATE; }
+    }
+
+    private void scheduleModelReloadDebounced() {
+        if (modelDebounceTimer == null) {
+            modelDebounceTimer = new javax.swing.Timer(800, e -> {
+                String path = modelPathField.getText().trim();
+                if (isValidModelPath(path)) {
+                    requestModelLoad(path, false);
+                }
+            });
+            modelDebounceTimer.setRepeats(false);
+        }
+        modelDebounceTimer.restart();
+    }
+
+    /**
+     * Запросить фоновую загрузку модели (дедуплицирует запросы).
+     * Если тот же путь уже грузится — повторная задача не ставится.
+     */
+    private void requestModelLoad(String rawPath, boolean force) {
+        final String newPathStr = Main.resolveModelPath(rawPath).toString();
+
+        synchronized (modelLock) {
+            if (!force && VoskEngine.isReady() && newPathStr.equals(loadedModelPath)) {
+                SwingUtilities.invokeLater(this::updateModelInfo);
+                return;
+            }
+            if (modelLoading && newPathStr.equals(pendingModelRequest)) {
+                return; // уже грузится этот же путь
+            }
+
+            pendingModelRequest = newPathStr;
+            modelLoading = true;
+            lastModelLoadError = null;
+            final int rate = getEffectiveSampleRate();
+
+            SwingUtilities.invokeLater(() -> {
+                modelInfoLabel.setText("⏳ Загрузка модели…");
+                modelInfoLabel.setForeground(new Color(200, 120, 0));
+            });
+
+            modelExecutor.submit(() -> {
+                try {
+                    synchronized (modelLock) {
+                        if (!newPathStr.equals(pendingModelRequest)) {
+                            Log.debug("GuiApp: skip stale model load: " + newPathStr);
+                            return;
+                        }
+                    }
+
+                    Log.info("GuiApp: loading model → " + newPathStr);
+                    boolean sameAsLoaded = VoskEngine.isReady()
+                            && newPathStr.equals(loadedModelPath);
+                    if (!sameAsLoaded) {
+                        if (VoskEngine.isReady()) {
+                            VoskEngine.close();
+                            loadedModelPath = null;
+                        }
+                        VoskEngine.init(newPathStr, rate);
+                        loadedModelPath = newPathStr;
+                    }
+                } catch (Throwable t) {
+                    String err = errorMessage(t);
+                    lastModelLoadError = err;
+                    Log.error("GuiApp: model load failed: " + err, t);
+                    SwingUtilities.invokeLater(() -> {
+                        modelInfoLabel.setText("✗ Ошибка загрузки модели: " + err);
+                        modelInfoLabel.setForeground(new Color(180, 0, 0));
+                        startRequestedWhileLoading = false;
+                        JOptionPane.showMessageDialog(this,
+                                "Не удалось загрузить модель Vosk:\n" + err,
+                                "Ошибка",
+                                JOptionPane.ERROR_MESSAGE);
+                    });
+                } finally {
+                    boolean becameIdle = false;
+                    synchronized (modelLock) {
+                        if (newPathStr.equals(pendingModelRequest)) {
+                            modelLoading = false;
+                            becameIdle = true;
+                        }
+                    }
+                    final boolean idleNow = becameIdle;
+                    SwingUtilities.invokeLater(() -> {
+                        updateModelInfo();
+                        if (idleNow && startRequestedWhileLoading
+                                && VoskEngine.isReady()
+                                && newPathStr.equals(loadedModelPath)) {
+                            startRequestedWhileLoading = false;
+                            statusLabel.setText("● Модель загружена — запуск…");
+                            statusLabel.setForeground(new Color(46, 125, 50));
+                            startService();
+                        } else if (idleNow && startRequestedWhileLoading) {
+                            // загрузка не удалась — сбросить флаг
+                            startRequestedWhileLoading = false;
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private static String errorMessage(Throwable t) {
+        if (t == null) return "неизвестная ошибка";
+        Throwable c = t;
+        while (c.getCause() != null && c.getCause() != c
+                && c instanceof RuntimeException) {
+            c = c.getCause();
+        }
+        String m = c.getMessage();
+        if (m == null || m.isBlank()) {
+            m = c.getClass().getSimpleName();
+        }
+        return m;
     }
 
     private void updateModelInfo() {
@@ -446,12 +626,28 @@ public final class GuiApp extends JFrame {
         boolean looksLikeModel = Files.exists(p.resolve("am.conf"))
                 || Files.exists(p.resolve("conf"))
                 || Files.exists(p.resolve("graph"));
-        if (looksLikeModel) {
-            modelInfoLabel.setText("✓ Модель найдена");
-            modelInfoLabel.setForeground(new Color(46, 125, 50));
-        } else {
+        if (!looksLikeModel) {
             modelInfoLabel.setText("⚠ Каталог существует, но не похож на модель Vosk");
             modelInfoLabel.setForeground(new Color(200, 120, 0));
+            return;
+        }
+
+        if (modelLoading) {
+            modelInfoLabel.setText("⏳ Загрузка модели…");
+            modelInfoLabel.setForeground(new Color(200, 120, 0));
+            return;
+        }
+
+        String resolved = Main.resolveModelPath(path).toString();
+        if (VoskEngine.isReady() && resolved.equals(loadedModelPath)) {
+            modelInfoLabel.setText("✓ Модель загружена");
+            modelInfoLabel.setForeground(new Color(46, 125, 50));
+        } else if (lastModelLoadError != null) {
+            modelInfoLabel.setText("✗ Ошибка загрузки модели: " + lastModelLoadError);
+            modelInfoLabel.setForeground(new Color(180, 0, 0));
+        } else {
+            modelInfoLabel.setText("✓ Модель найдена (будет загружена)");
+            modelInfoLabel.setForeground(new Color(46, 125, 50));
         }
     }
 
@@ -557,7 +753,22 @@ public final class GuiApp extends JFrame {
             return;
         }
 
-        // ---- Проверка модели ----
+        if (cfg.isMicrophoneEnabled()) {
+            String audioCfg = cfg.getAudioDevice();
+            if (audioCfg != null && audioCfg.startsWith("process:")
+                    && !WindowsVersion.supportsProcessLoopback()) {
+                JOptionPane.showMessageDialog(this,
+                        "Захват звука конкретного процесса недоступен на этой ОС.\n\n"
+                                + "Application Loopback API поддерживается только в Windows 10 "
+                                + "версии 2004 (build " + WindowsVersion.MIN_BUILD_PROCESS_LOOPBACK
+                                + ") и новее.\n\n"
+                                + "Выберите другой источник ([MIC] или [LOOPBACK]).",
+                        "Недоступно",
+                        JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+        }
+
         Path modelPath = Main.resolveModelPath(cfg.getModelPath());
         if (!Files.exists(modelPath) || !Files.isDirectory(modelPath)) {
             JOptionPane.showMessageDialog(this,
@@ -567,26 +778,15 @@ public final class GuiApp extends JFrame {
             return;
         }
 
-        // ---- Перезагрузка модели, если путь изменился ----
-        String newModelPathStr = modelPath.toString();
-        if (VoskEngine.isReady() && loadedModelPath != null
-                && !loadedModelPath.equals(newModelPathStr)) {
-            Log.info("GuiApp: model path changed → reloading");
-            Log.info("  was: " + loadedModelPath);
-            Log.info("  now: " + newModelPathStr);
-            VoskEngine.close();
-            loadedModelPath = null;
-        }
-
-        try {
-            VoskEngine.init(newModelPathStr, cfg.getSampleRate());
-            loadedModelPath = newModelPathStr;
-        } catch (IOException e) {
-            Log.error("GuiApp: Vosk init failed: " + e.getMessage(), e);
-            JOptionPane.showMessageDialog(this,
-                    "Не удалось загрузить модель Vosk:\n" + e.getMessage(),
-                    "Ошибка",
-                    JOptionPane.ERROR_MESSAGE);
+        // ---- Модель Vosk: если ещё не готова — запустить загрузку и вернуться ----
+        String resolvedModelPath = modelPath.toString();
+        boolean modelReady = VoskEngine.isReady()
+                && resolvedModelPath.equals(loadedModelPath);
+        if (!modelReady) {
+            startRequestedWhileLoading = true;
+            requestModelLoad(cfg.getModelPath(), false);
+            statusLabel.setText("⏳ Загрузка модели, запуск после завершения…");
+            statusLabel.setForeground(new Color(200, 120, 0));
             return;
         }
 
@@ -595,7 +795,7 @@ public final class GuiApp extends JFrame {
             TranscriptClient.init(cfg.getTranscriptServerUrl(), cfg.getDeviceName());
         }
 
-        // ---- Источник звука (MIC или LOOPBACK) ----
+        // ---- Источник звука ----
         audioSource = null;
         if (cfg.isMicrophoneEnabled()) {
             try {
@@ -691,14 +891,21 @@ public final class GuiApp extends JFrame {
             modes.add("HTTP :" + cfg.getPort());
         }
         if (cfg.isMicrophoneEnabled()) {
-            String src = cfg.getAudioDevice();
-            if (src == null || src.isBlank()) src = "microphone(default)";
-            modes.add("SRC → " + cfg.getTranscriptServerUrl());
+            String src = describeSource(cfg.getAudioDevice());
+            modes.add("SRC " + src + " → " + cfg.getTranscriptServerUrl());
         }
         if (cfg.isForwardToTranscript()) {
             modes.add("FORWARD → " + cfg.getTranscriptServerUrl());
         }
         sb.append(String.join(" | ", modes));
         serverInfoLabel.setText(sb.toString());
+    }
+
+    private String describeSource(String audioCfg) {
+        if (audioCfg == null || audioCfg.isBlank()) return "MIC(default)";
+        if (audioCfg.startsWith("process:"))  return "PROCESS(" + audioCfg.substring(8) + ")";
+        if (audioCfg.startsWith("loopback:")) return "LOOPBACK";
+        if (audioCfg.startsWith("mic:"))      return "MIC";
+        return "MIC";
     }
 }

@@ -4,7 +4,7 @@ import com.sun.jna.Structure;
 
 /**
  * Native-структуры и константы для Windows Core Audio (WASAPI).
- * Используется в {@link WasapiLoopback}.
+ * Используется в {@link WasapiLoopback} и {@link WasapiProcessLoopback}.
  *
  * Только Windows. На других ОС этот класс не задействован.
  */
@@ -15,12 +15,6 @@ public final class WasapiStructs {
     // ============================================================
     //  GUID — 16 байт
     // ============================================================
-    // typedef struct _GUID {
-    //     DWORD Data1;      // 4 bytes
-    //     WORD  Data2;      // 2 bytes
-    //     WORD  Data3;      // 2 bytes
-    //     BYTE  Data4[8];   // 8 bytes
-    // } GUID;
 
     @Structure.FieldOrder({"data1", "data2", "data3", "data4"})
     public static class GUID extends Structure {
@@ -32,7 +26,6 @@ public final class WasapiStructs {
         public GUID() {}
 
         public GUID(String uuid) {
-            // Формат: "BCDE0395-E52F-467C-8E3D-C4579291692E"
             String[] p = uuid.split("-");
             if (p.length != 5) {
                 throw new IllegalArgumentException("Bad GUID: " + uuid);
@@ -52,21 +45,6 @@ public final class WasapiStructs {
     // ============================================================
     //  WAVEFORMATEX
     // ============================================================
-    // typedef struct tWAVEFORMATEX {
-    //     WORD  wFormatTag;       // 2
-    //     WORD  nChannels;        // 2
-    //     DWORD nSamplesPerSec;   // 4
-    //     DWORD nAvgBytesPerSec;  // 4
-    //     WORD  nBlockAlign;      // 2
-    //     WORD  wBitsPerSample;   // 2
-    //     WORD  cbSize;           // 2
-    // } WAVEFORMATEX;             // = 18 байт
-    //
-    // ВАЖНО: JNA по умолчанию выравнивает структуру до 4 байт → размер
-    // в памяти JNA = 20 байт. Но мы ЭТУ структуру только читаем из
-    // памяти, выделенной CoTaskMemAlloc (18 или 40 байт). Смещения полей
-    // (0, 2, 4, 8, 12, 14, 16) совпадают с Windows — читаем корректно.
-    // В WASAPI мы передаём ИСХОДНЫЙ указатель fmtPtr, а не этот struct.
 
     @Structure.FieldOrder({"wFormatTag", "nChannels", "nSamplesPerSec",
             "nAvgBytesPerSec", "nBlockAlign", "wBitsPerSample",
@@ -90,7 +68,13 @@ public final class WasapiStructs {
     public static final String IID_IAudioClient         = "1CB9AD4C-DBFA-4c32-B178-C2F568A703B2";
     public static final String IID_IAudioCaptureClient  = "C8ADBD64-E71E-48a0-A4DE-185C395CD317";
 
-    // PKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
+    // Application Loopback (Windows 10 2004+)
+    public static final String IID_IActivateAudioInterfaceCompletionHandler
+            = "41D949AB-9862-444A-80F6-C261334DA5EB";
+    public static final String IID_IActivateAudioInterfaceAsyncOperation
+            = "72A22D78-CDE4-431D-B8CC-843A71199B6D";
+
+    // PKEY_Device_FriendlyName
     public static final String PKEY_Device_FriendlyName_FMTID = "A45C254E-DF1C-4EFD-8020-67D146A850E0";
     public static final int    PKEY_Device_FriendlyName_PID   = 14;
 
@@ -101,7 +85,7 @@ public final class WasapiStructs {
     public static final int CLSCTX_ALL = 0x17;
 
     // EDataFlow
-    public static final int eRender  = 0; // устройства воспроизведения (наушники, динамики)
+    public static final int eRender  = 0;
     public static final int eCapture = 1;
     public static final int eAll     = 2;
 
@@ -126,6 +110,7 @@ public final class WasapiStructs {
     // PROPVARIANT vt
     public static final int VT_EMPTY  = 0;
     public static final int VT_LPWSTR = 31;
+    public static final int VT_BLOB   = 0x41;
 
     // WAVE format tags
     public static final int WAVE_FORMAT_PCM        = 1;
@@ -145,8 +130,28 @@ public final class WasapiStructs {
     public static final int S_FALSE               = 1;
     public static final int RPC_E_CHANGED_MODE    = 0x80010106;
     public static final int AUDCLNT_E_BUFFER_TOO_LARGE = 0x88890006;
+    public static final int E_NOINTERFACE         = 0x80004002;
 
     // AUDCLNT_BUFFERFLAGS_*
     public static final int AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY = 0x1;
     public static final int AUDCLNT_BUFFERFLAGS_SILENT             = 0x2;
+
+    // ============================================================
+    //  Application Loopback (Windows 10 2004+)
+    // ============================================================
+    // Device path для ActivateAudioInterfaceAsync
+    //   #define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+    public static final String VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK = "VAD\\Process_Loopback";
+
+    // AUDIOCLIENT_ACTIVATION_TYPE
+    public static final int AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT          = 0;
+    public static final int AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1;
+
+    // PROCESS_LOOPBACK_MODE
+    public static final int PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0;
+    public static final int PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1;
+
+    // Размер AUDIOCLIENT_ACTIVATION_PARAMS:
+    //   ActivationType (4) + TargetProcessId (4) + ProcessLoopbackMode (4) = 12
+    public static final int AUDIOCLIENT_ACTIVATION_PARAMS_SIZE = 12;
 }

@@ -128,27 +128,9 @@ public final class VoskEngine {
     }
 
     // ============================================================
-    //  Потоковое распознавание (для микрофона)
+    //  Потоковое распознавание (микрофон / loopback / process-loopback)
     // ============================================================
 
-    /**
-     * Потоковый распознаватель. Создаётся на один сеанс захвата микрофона.
-     * Потокобезопасен только в рамках одного потока (используйте из одного потока).
-     *
-     * Использование:
-     *   try (VoskEngine.Stream s = VoskEngine.newStream()) {
-     *       for (byte[] chunk : microphoneChunks) {
-     *           String partial = s.accept(chunk);   // может быть null
-     *           if (partial != null) sendPartial(partial);
-     *           if (s.hasFinal()) {
-     *               String fin = s.takeFinal();
-     *               sendRecognized(fin);
-     *           }
-     *       }
-     *       String fin = s.finish();
-     *       if (fin != null && !fin.isEmpty()) sendRecognized(fin);
-     *   }
-     */
     public static final class Stream implements AutoCloseable {
 
         private final Recognizer recognizer;
@@ -160,13 +142,8 @@ public final class VoskEngine {
         }
 
         /**
-         * Скормить очередной кусок PCM (16-bit LE, mono, sampleRate).
-         * Возвращает:
-         *   - актуальный partial-текст (может быть пустой строкой),
-         *   - или null, если partial не изменился.
-         *
-         * Если вернулось true — значит Vosk завершил фразу и есть финальный
-         * результат; его можно забрать через {@link #takeFinal()}.
+         * Скормить кусок PCM. Возвращает partial, если он изменился, иначе null.
+         * Для полноценной работы используйте {@link #acceptAndMaybeFinal(byte[])}.
          */
         public String accept(byte[] pcm) {
             if (pcm == null || pcm.length < 2) return null;
@@ -179,7 +156,6 @@ public final class VoskEngine {
 
             boolean endOfUtterance = recognizer.acceptWaveForm(shorts, n);
             if (endOfUtterance) {
-                // Фраза завершена — финальный результат будет в takeFinal().
                 return null;
             }
             String partialJson = recognizer.getPartialResult();
@@ -187,26 +163,27 @@ public final class VoskEngine {
             if (partial == null) partial = "";
             if (!partial.equals(lastPartial)) {
                 lastPartial = partial;
+                if (Log.isDebugEnabled() && !partial.isEmpty()) {
+                    Log.debug("[partial] " + partial);
+                }
                 return partial;
             }
             return null;
         }
 
-        /** true, если Vosk завершил текущую фразу и есть финальный результат. */
         public boolean hasFinal() {
-            // У Recognizer нет прямого метода «есть ли финальный результат»,
-            // но после acceptWaveForm()==true — да. Мы запоминаем это в accept().
-            // Здесь просто проверяем по факту — если последний accept вернул
-            // «конец фразы». Реализуемо через флаг, но для простоты —
-            // просто вызываем getResult(), он вернёт «{text:""}» если ничего нет.
-            return false; // см. acceptWithFinal() ниже
+            return false;
         }
 
         /**
-         * Альтернативный метод: сразу вернуть финальный текст, если фраза
-         * завершена. В большинстве случаев используйте его.
+         * Основной метод для источников звука (микрофон / loopback / process).
          *
-         * Возвращает финальный текст или null, если фраза ещё не завершена.
+         * Возвращает:
+         *   • финальный текст, если Vosk завершил фразу (может быть ""),
+         *   • null — если фраза ещё не завершена (partial обновлён внутри).
+         *
+         * При включённом DEBUG каждый раз, когда partial изменился,
+         * в лог пишется строка вида  [DEBUG] [partial] <текст>.
          */
         public String acceptAndMaybeFinal(byte[] pcm) {
             if (pcm == null || pcm.length < 2) return null;
@@ -226,11 +203,14 @@ public final class VoskEngine {
             if (partial == null) partial = "";
             if (!partial.equals(lastPartial)) {
                 lastPartial = partial;
+                if (Log.isDebugEnabled() && !partial.isEmpty()) {
+                    Log.debug("[partial] " + partial);
+                }
             }
             return null;
         }
 
-        /** Забрать финальный результат (после accept()==true или после finish()). */
+        /** Забрать финальный результат (после accept()==true). */
         public String takeFinal() {
             String res = recognizer.getResult();
             String text = extractText(res);
@@ -238,7 +218,7 @@ public final class VoskEngine {
             return text == null ? "" : text;
         }
 
-        /** Завершить сессию: вернуть последний финальный текст (getFinalResult). */
+        /** Завершить сессию: вернуть последний финальный текст. */
         public String finish() {
             String res = recognizer.getFinalResult();
             String text = extractText(res);
@@ -252,6 +232,9 @@ public final class VoskEngine {
 
         @Override
         public void close() {
+            if (Log.isDebugEnabled()) {
+                Log.debug("[stream] recognizer closed");
+            }
             try { recognizer.close(); } catch (Exception ignored) {}
         }
 
@@ -269,10 +252,13 @@ public final class VoskEngine {
         }
     }
 
-    /** Создать потоковый распознаватель (для микрофона). */
+    /** Создать потоковый распознаватель (для микрофона / loopback / process). */
     public static Stream newStream() throws IOException {
         Model m = model;
         if (m == null) throw new IOException("Vosk model is not initialized");
+        if (Log.isDebugEnabled()) {
+            Log.debug("[stream] new recognizer created");
+        }
         return new Stream(new Recognizer(m, sampleRate));
     }
 

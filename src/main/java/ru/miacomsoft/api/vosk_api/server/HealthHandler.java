@@ -4,8 +4,10 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import org.json.JSONObject;
 import ru.miacomsoft.api.vosk_api.Config;
-import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.device.WasapiLoopback;
+import ru.miacomsoft.api.vosk_api.device.WindowsVersion;
+import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -14,19 +16,27 @@ import java.nio.charset.StandardCharsets;
 /**
  * GET /health
  *
- * 200 { "status": "ok", "ready": true, "sampleRate": 16000, "activeRequests": 0 }
- * 503 { "status": "not ready", "ready": false }
+ * 200 { "status": "ok", "ready": true, "sampleRate": 16000, "activeRequests": 0,
+ *       "port": 8087,
+ *       "platform": {
+ *         "os": "Windows 11",
+ *         "windows": true,
+ *         "windowsBuild": 22631,
+ *         "deviceLoopback": true,
+ *         "processLoopback": true
+ *       },
+ *       "transcript": {
+ *         "enabled": true,
+ *         "deviceName": "...",
+ *         "serverUrl": "http://localhost:8080",
+ *         "forwardToTranscript": true,
+ *         "microphoneEnabled": false,
+ *         "audioDevice": "loopback:{0.0.0.00000000}.{...}",
+ *         "sentOk": 12,
+ *         "sentFailed": 0
+ *       } }
  *
- * Дополнительно (если включена интеграция с проектом 2):
- *   "transcript": {
- *     "enabled": true,
- *     "deviceName": "...",
- *     "serverUrl": "http://localhost:8080",
- *     "forwardToTranscript": true,
- *     "microphoneEnabled": false,
- *     "sentOk": 12,
- *     "sentFailed": 0
- *   }
+ * 503 { "status": "not ready", "ready": false, ... }
  */
 public final class HealthHandler implements HttpHandler {
 
@@ -47,6 +57,18 @@ public final class HealthHandler implements HttpHandler {
         resp.put("sampleRate", VoskEngine.getSampleRate());
         resp.put("activeRequests", VoskEngine.getActiveRequests());
 
+        // ---- Платформа ----
+        JSONObject platform = new JSONObject();
+        platform.put("os", System.getProperty("os.name", "?"));
+        platform.put("osVersion", System.getProperty("os.version", "?"));
+        platform.put("arch", System.getProperty("os.arch", "?"));
+        boolean win = WindowsVersion.isWindows();
+        platform.put("windows", win);
+        platform.put("windowsBuild", win ? WindowsVersion.getBuildNumber() : -1);
+        platform.put("deviceLoopback", WasapiLoopback.isSupported());
+        platform.put("processLoopback", WindowsVersion.supportsProcessLoopback());
+        resp.put("platform", platform);
+
         Config cfg = null;
         try {
             cfg = Config.get();
@@ -55,7 +77,6 @@ public final class HealthHandler implements HttpHandler {
         if (cfg != null) {
             resp.put("port", cfg.getPort());
 
-            // ---- Статус интеграции с проектом 2 ----
             JSONObject tr = new JSONObject();
             boolean clientActive = TranscriptClient.get() != null;
             tr.put("enabled", clientActive);
@@ -63,6 +84,7 @@ public final class HealthHandler implements HttpHandler {
             tr.put("serverUrl", cfg.getTranscriptServerUrl());
             tr.put("forwardToTranscript", cfg.isForwardToTranscript());
             tr.put("microphoneEnabled", cfg.isMicrophoneEnabled());
+            tr.put("audioDevice", cfg.getAudioDevice());
 
             TranscriptClient tc = TranscriptClient.get();
             if (tc != null) {

@@ -239,6 +239,69 @@ java -cp ... Main /etc/vosk-api/config.json --port=9000
 > (чистый JSON). Комментарии из исходного шаблона при этом теряются — это нормально,
 > они нужны только как подсказка при первом создании файла.
 
+## Источники звука
+
+Зависит от ОС. GUI показывает только доступные на текущей платформе.
+
+| Платформа | MIC | LOOPBACK (весь звук с наушников) | PROCESS (звук одной программы) |
+|---|---|---|---|
+| **Windows 10 2004+** (build ≥ 19041) | ✅ | ✅ | ✅ |
+| **Windows 8 / 10 < 2004** | ✅ | ✅ | ❌ |
+| **Windows 7** | ✅ | ❌ (WASAPI есть, но без loopback-флага) | ❌ |
+| **Linux** (PulseAudio/PipeWire) | ✅ (включая `Monitor of …`) | ❌ | ❌ |
+| **macOS** | ✅ (с BlackHole / Soundflower) | ❌ | ❌ |
+
+### Формат `audioDevice` в `config.json`
+
+| Значение | Источник |
+|---|---|
+| `""` | микрофон по умолчанию |
+| `"mic:<name>"` | конкретный микрофон / Stereo Mix / Monitor of … / BlackHole |
+| `"loopback:<endpointId>"` | весь звук с выбранного устройства воспроизведения (Windows) |
+| `"process:<pid>"` | звук конкретного процесса (Windows 10 2004+) |
+
+### Как это работает
+
+**LOOPBACK (Windows, любой билд с WASAPI)** — `WasapiLoopback`:
+- `IMMDeviceEnumerator::EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)`
+- `IAudioClient::Initialize(SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 500ms, mixFormat)`
+- `IAudioCaptureClient::GetBuffer` → конвертация в 16-bit LE mono `sampleRate` → Vosk.
+
+**PROCESS (Windows 10 2004+)** — `WasapiProcessLoopback`:
+- `mmdevapi!ActivateAudioInterfaceAsync(L"VAD\\Process_Loopback", IID_IAudioClient, &propVariant, completionHandler, &op)`
+- `propVariant` — `VT_BLOB`, содержит `AUDIOCLIENT_ACTIVATION_PARAMS`:
+  - `ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`
+  - `TargetProcessId = PID`
+  - `ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`
+- Фиктивный COM-объект `IActivateAudioInterfaceCompletionHandler` (vtable из 4 указателей) — ловит `ActivateCompleted`.
+- В callback: `IActivateAudioInterfaceAsyncOperation::GetActivateResult` → `IAudioClient*`.
+- Дальше — как в LOOPBACK.
+
+### Что выбрать
+
+- **«Только голос из Zoom/Telegram/Discord»** → PROCESS с PID этого приложения.
+- **«Весь звук с наушников»** → LOOPBACK (или MIC с `Monitor of …` на Linux / BlackHole на macOS).
+- **«Микрофон»** → MIC.
+
+### Отличие PROCESS от LOOPBACK
+
+PROCESS захватывает **только** звук указанного процесса и его дочерних процессов (`INCLUDE_TARGET_PROCESS_TREE`).
+LOOPBACK захватывает **всё**, что играет на выбранном устройстве воспроизведения:
+музыка, уведомления, реклама, голоса созвонов, системные звуки — всё вместе.
+
+### Проверка поддержки
+
+В `/health` есть блок `platform`:
+
+```json
+"platform": {
+  "os": "Windows 11",
+  "windows": true,
+  "windowsBuild": 22631,
+  "deviceLoopback": true,
+  "processLoopback": true
+}
+
 ---
 
 ## HTTP API

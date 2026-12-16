@@ -9,6 +9,6 @@
   "sampleRate": 16000,
   "deviceName": "vosk-api-server",
   "forwardToTranscript": true,
-  "audioDevice": "loopback:{0.0.0.00000000}.{75782296-5815-49a4-b35a-3d283b947226}",
+  "audioDevice": "",
   "serverEnabled": false
 }

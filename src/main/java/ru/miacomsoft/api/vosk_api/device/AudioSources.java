@@ -6,22 +6,22 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Фабрика источников звука: объединяет микрофоны (javax.sound.sampled)
- * и WASAPI loopback-устройства (Windows) в один список.
+ * Фабрика источников звука.
  *
- * Используется GuiApp (выбор в JComboBox) и Main (создание источника
- * по строке из config.json).
+ * listAll() собирает:
+ *   • default MIC;
+ *   • MIC-устройства из javax.sound.sampled;
+ *   • LOOPBACK-устройства из WASAPI (только Windows);
+ *   • PROCESS-процессы (только Windows 10 2004+ / build 19041+).
+ *
+ * На Linux / macOS / Windows < 2004 PROCESS-записи не добавляются —
+ * пользователь в GUI увидит только MIC и (на Windows) LOOPBACK.
  */
 public final class AudioSources {
 
     private AudioSources() {}
 
-    /**
-     * Список всех источников:
-     *   • первый элемент — «по умолчанию — микрофон» (пустое имя);
-     *   • далее MIC-устройства из AudioSystem.getMixerInfo();
-     *   • затем LOOPBACK-устройства из WASAPI (только Windows).
-     */
+    /** Все доступные источники (зависит от ОС). */
     public static List<AudioDeviceEntry> listAll() {
         List<AudioDeviceEntry> out = new ArrayList<>();
 
@@ -30,11 +30,11 @@ public final class AudioSources {
 
         // 1. MIC из javax.sound.sampled
         for (String name : MicrophoneCapture.listInputDevices()) {
-            if (name == null || name.isEmpty()) continue; // skip default marker
+            if (name == null || name.isEmpty()) continue;
             out.add(new AudioDeviceEntry(name, "", AudioDeviceEntry.Type.MIC));
         }
 
-        // 2. LOOPBACK из WASAPI (только Windows)
+        // 2. LOOPBACK (Windows — любая версия, где есть WASAPI)
         if (WasapiLoopback.isSupported()) {
             try {
                 List<AudioDeviceEntry> loops = WasapiLoopback.listOutputDevices();
@@ -45,26 +45,51 @@ public final class AudioSources {
             }
         }
 
+        // 3. PROCESS loopback (Windows 10 2004+)
+        if (WindowsVersion.supportsProcessLoopback()) {
+            try {
+                List<AudioProcess> processes = ProcessEnumerator.listProcesses();
+                for (AudioProcess p : processes) {
+                    out.add(new AudioDeviceEntry(
+                            p.name + " (PID " + p.pid + ")",
+                            String.valueOf(p.pid),
+                            AudioDeviceEntry.Type.PROCESS));
+                }
+            } catch (Throwable t) {
+                Log.warn("AudioSources: ProcessEnumerator.listProcesses failed: "
+                        + t.getMessage());
+            }
+        }
+
         return out;
     }
 
-    /**
-     * Создать источник звука по AudioDeviceEntry.
-     *   • MIC (в т.ч. default) → MicrophoneCapture
-     *   • LOOPBACK             → WasapiLoopback
-     */
+    /** Создать источник по AudioDeviceEntry. */
     public static AudioSource create(AudioDeviceEntry entry, int sampleRate) {
         if (entry == null || entry.type == AudioDeviceEntry.Type.MIC) {
             String name = entry == null ? "" : entry.name;
             return new MicrophoneCapture(sampleRate, name);
         }
+
+        if (entry.type == AudioDeviceEntry.Type.PROCESS) {
+            if (!WindowsVersion.supportsProcessLoopback()) {
+                Log.warn("AudioSources: process loopback not supported on this OS "
+                        + "— falling back to default MIC");
+                return new MicrophoneCapture(sampleRate, "");
+            }
+            return new WasapiProcessLoopback(entry, sampleRate);
+        }
+
+        // LOOPBACK (device)
+        if (!WasapiLoopback.isSupported()) {
+            Log.warn("AudioSources: device loopback not supported on this OS "
+                    + "— falling back to default MIC");
+            return new MicrophoneCapture(sampleRate, "");
+        }
         return new WasapiLoopback(entry, sampleRate);
     }
 
-    /**
-     * Создать источник по строке из config.json ("audioDevice").
-     * Пустая строка → default MIC.
-     */
+    /** Создать источник по строке из config.json ("audioDevice"). */
     public static AudioSource createFromConfigString(String configValue, int sampleRate) {
         AudioDeviceEntry entry = AudioDeviceEntry.fromConfigString(
                 configValue, configValue);
@@ -73,7 +98,7 @@ public final class AudioSources {
 
     /**
      * Найти entry в списке по строке из config.json.
-     * Нужен GUI, чтобы выбрать правильный элемент в JComboBox.
+     * Используется GUI, чтобы выбрать правильный элемент в JComboBox.
      * Если не найден — возвращает default MIC (первый элемент).
      */
     public static AudioDeviceEntry resolve(List<AudioDeviceEntry> all, String configValue) {
@@ -84,7 +109,7 @@ public final class AudioSources {
         for (AudioDeviceEntry e : all) {
             if (e.toConfigString().equals(v)) return e;
         }
-        // если не нашли точно — пробуем по имени
+        // fallback: совпадение по имени
         for (AudioDeviceEntry e : all) {
             if (e.name.equals(v)) return e;
         }

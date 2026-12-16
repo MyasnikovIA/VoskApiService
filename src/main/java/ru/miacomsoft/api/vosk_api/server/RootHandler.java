@@ -4,6 +4,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import ru.miacomsoft.api.vosk_api.Config;
 import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.device.WasapiLoopback;
+import ru.miacomsoft.api.vosk_api.device.WindowsVersion;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -37,6 +39,27 @@ public final class RootHandler implements HttpHandler {
         sb.append("Authorization: Bearer <api-key>\n");
         sb.append("CORS: enabled\n");
 
+        // ---- Платформа ----
+        sb.append("\n");
+        sb.append("Platform capabilities:\n");
+        sb.append("  os:               ").append(System.getProperty("os.name", "?")).append("\n");
+        if (WindowsVersion.isWindows()) {
+            int build = WindowsVersion.getBuildNumber();
+            sb.append("  windows build:    ").append(build).append("\n");
+        }
+        sb.append("  device loopback:  ")
+                .append(WasapiLoopback.isSupported() ? "supported" : "not supported")
+                .append("   (WASAPI — весь звук с устройства воспроизведения)\n");
+        sb.append("  process loopback: ")
+                .append(WindowsVersion.supportsProcessLoopback() ? "supported" : "not supported")
+                .append("   (Application Loopback API — Windows 10 2004+, build ")
+                .append(WindowsVersion.MIN_BUILD_PROCESS_LOOPBACK).append("+)\n");
+        if (!WindowsVersion.isWindows()) {
+            sb.append("  note:             на не-Windows доступны только [MIC] (включая\n");
+            sb.append("                    'Monitor of ...' в PulseAudio/PipeWire и BlackHole в macOS)\n");
+        }
+        sb.append("  audioDevice spec: '' | 'mic:<name>' | 'loopback:<endpointId>' | 'process:<pid>'\n");
+
         // ---- Информация об интеграции с проектом 2 ----
         try {
             Config cfg = Config.get();
@@ -46,6 +69,7 @@ public final class RootHandler implements HttpHandler {
             sb.append("  transcriptServerUrl:  ").append(cfg.getTranscriptServerUrl()).append("\n");
             sb.append("  forwardToTranscript:  ").append(cfg.isForwardToTranscript()).append("\n");
             sb.append("  microphoneEnabled:    ").append(cfg.isMicrophoneEnabled()).append("\n");
+            sb.append("  audioDevice:          ").append(cfg.getAudioDevice()).append("\n");
 
             TranscriptClient tc = TranscriptClient.get();
             if (tc != null) {
@@ -62,11 +86,11 @@ public final class RootHandler implements HttpHandler {
             sb.append("  • If forwardToTranscript=true, every successful POST /v1/tools/asr\n");
             sb.append("    result is also sent to TranscriptServer as\n");
             sb.append("      [RECOGNIZED][<deviceName>]<text>\n");
-            sb.append("  • If microphoneEnabled=true, this service captures the local\n");
-            sb.append("    microphone, recognizes speech in real time via Vosk and sends\n");
+            sb.append("  • If microphoneEnabled=true, this service captures the selected\n");
+            sb.append("    audio source (MIC / LOOPBACK / PROCESS), recognizes speech in\n");
+            sb.append("    real time via Vosk and sends to TranscriptServer:\n");
             sb.append("      [PARTIAL][<deviceName>]<text>\n");
             sb.append("      [RECOGNIZED][<deviceName>]<text>\n");
-            sb.append("    to TranscriptServer.\n");
         } catch (Exception ignored) {
             // Config ещё не загружен — не критично
         }
