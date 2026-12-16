@@ -21,8 +21,9 @@ import java.util.List;
  *  "Attempt to mutate in notification" при изменении модели из DocumentListener.)
  *
  * Поведение:
- *   • пользователь печатает — список в popup фильтруется (без учёта регистра
- *     по displayLabel / name / config-строке);
+ *   • клик по ▼ / стрелка вниз при закрытом popup — показывается ВЕСЬ список
+ *     (если в поле — displayLabel выбранного элемента);
+ *   • если пользователь начал печатать — список фильтруется по введённому тексту;
  *   • пустое поле — показывается весь список;
  *   • можно выбрать элемент мышью, либо стрелками ↑/↓ + Enter;
  *   • Esc — закрыть popup;
@@ -141,7 +142,7 @@ public final class FilterableDeviceComboBox extends JPanel {
     }
 
     // ------------------------------------------------------------
-    //  Публичный API (совместим с тем, что ожидает ChannelCardPanel)
+    //  Публичный API
     // ------------------------------------------------------------
 
     @Override
@@ -158,6 +159,9 @@ public final class FilterableDeviceComboBox extends JPanel {
         if (items != null) {
             allItems.addAll(items);
         }
+        // Сбрасываем отфильтрованную модель — при следующем открытии она
+        // будет построена заново.
+        listModel.clear();
         setConfigString(keep);
     }
 
@@ -198,6 +202,7 @@ public final class FilterableDeviceComboBox extends JPanel {
         } finally {
             updating = false;
         }
+        listModel.clear();
     }
 
     /** Получить строку для config.json с учётом введённого текста. */
@@ -205,12 +210,10 @@ public final class FilterableDeviceComboBox extends JPanel {
         String raw = textField.getText() == null ? "" : textField.getText().trim();
         if (raw.isEmpty()) return "";
 
-        // Если выбранный элемент совпадает с текущим текстом — используем его.
         if (selected != null && selected.displayLabel().equals(raw)) {
             return selected.toConfigString();
         }
 
-        // Точное совпадение с элементом списка.
         for (AudioDeviceEntry e : allItems) {
             if (e.displayLabel().equals(raw)
                     || e.name.equals(raw)
@@ -219,14 +222,12 @@ public final class FilterableDeviceComboBox extends JPanel {
             }
         }
 
-        // Пользователь ввёл готовую config-строку вручную.
         if (raw.startsWith("mic:")
                 || raw.startsWith("loopback:")
                 || raw.startsWith("process:")) {
             return raw;
         }
 
-        // Произвольный текст — считаем именем микрофона.
         return "mic:" + raw;
     }
 
@@ -250,13 +251,12 @@ public final class FilterableDeviceComboBox extends JPanel {
         selected = null;
         final String text = textField.getText();
 
-        // Выполняем фильтрацию ПОСЛЕ завершения document-события,
-        // чтобы не мутировать UI внутри блокировки документа.
         SwingUtilities.invokeLater(() -> {
             rebuildFilteredModel(text);
             if (textField.hasFocus() && !listModel.isEmpty()) {
                 if (!popup.isVisible()) {
-                    showPopup();
+                    updatePopupSize();
+                    popup.show(textField, 0, textField.getHeight());
                 } else {
                     updatePopupSize();
                 }
@@ -282,11 +282,33 @@ public final class FilterableDeviceComboBox extends JPanel {
         }
     }
 
+    /**
+     * Показать popup.
+     *
+     * Если в поле — displayLabel выбранного элемента (пользователь не печатал),
+     * показываем ВЕСЬ список и выделяем текущий selected.
+     * Если пользователь печатал — фильтруем по введённому тексту.
+     */
     private void showPopup() {
+        String raw = textField.getText() == null ? "" : textField.getText().trim();
+
+        boolean isSelectedLabel = selected != null
+                && selected.displayLabel().equals(raw);
+
+        String query = isSelectedLabel ? "" : raw;
+
+        rebuildFilteredModel(query);
+
         if (listModel.isEmpty()) {
-            rebuildFilteredModel(textField.getText());
+            return;
         }
-        if (listModel.isEmpty()) return;
+
+        if (selected != null) {
+            list.setSelectedValue(selected, true);
+            int idx = list.getSelectedIndex();
+            if (idx >= 0) list.ensureIndexIsVisible(idx);
+        }
+
         updatePopupSize();
         popup.show(textField, 0, textField.getHeight());
     }
