@@ -1,21 +1,37 @@
 package ru.miacomsoft.api.vosk_api;
 
-import com.sun.net.httpserver.HttpServer;
-
+import javax.swing.SwingUtilities;
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.concurrent.Executors;
 
+/**
+ * Точка входа.
+ *
+ * Режимы:
+ *   • СЕРВЕРНЫЙ — если в командной строке передан хотя бы один аргумент
+ *     (путь к config.json или --key=value оверрайды).
+ *     Запускает headless-сервис (HTTP + опционально микрофон).
+ *
+ *   • GUI — если аргументов нет вообще.
+ *     Открывает Swing-окно (GuiApp), в котором можно выбрать модель,
+ *     источник звука, имя устройства, адрес TranscriptServer и
+ *     включить/выключить HTTP-сервер.
+ *
+ * Оверрайды через CLI (в серверном режиме):
+ *   --port=8088  --modelPath=/path  --deviceName=my-pc
+ *   --transcriptServerUrl=http://host:8080
+ *   --forwardToTranscript=true  --microphoneEnabled=true
+ *   --serverEnabled=true  --audioDevice="USB Microphone"
+ *   --apiKeys=k1,k2  --maxBodyBytes=...  --sampleRate=16000  --debug=true
+ */
 public final class Main {
 
     private Main() {}
 
     public static void main(String[] args) {
-        // ВАЖНО: Заставляем JNA (библиотеку для связи с нативным Vosk)
-        // использовать UTF-8, иначе на Windows русские буквы превращаются в кракозябры.
+        // ВАЖНО: JNA + UTF-8, иначе на Windows русские буквы — кракозябры.
         System.setProperty("jna.encoding", "UTF-8");
 
         Log.info("========================================");
@@ -28,6 +44,11 @@ public final class Main {
                 + " / " + System.getProperty("os.arch"));
         Log.info("  user.dir: " + System.getProperty("user.dir"));
 
+        boolean serverMode = args != null && args.length > 0;
+        Log.info("  Mode: " + (serverMode
+                ? "SERVER (args present: " + args.length + ")"
+                : "GUI (no args)"));
+
         try {
             Config.load(args);
         } catch (IOException e) {
@@ -35,6 +56,19 @@ public final class Main {
             System.exit(1);
             return;
         }
+
+        if (serverMode) {
+            runServerMode();
+        } else {
+            runGuiMode();
+        }
+    }
+
+    // ============================================================
+    //  Серверный режим (headless)
+    // ============================================================
+
+    private static void runServerMode() {
         Config cfg = Config.get();
 
         Path configSource = cfg.getSourcePath();
@@ -43,6 +77,18 @@ public final class Main {
                     + "(no config.json, no -Dconfig, no CLI argument)");
         } else {
             Log.info("Config source: " + configSource);
+        }
+
+        Log.info("Device name:          " + cfg.getDeviceName());
+        Log.info("Transcript server:    " + cfg.getTranscriptServerUrl());
+        Log.info("Forward to transcript:" + cfg.isForwardToTranscript());
+        Log.info("Microphone enabled:   " + cfg.isMicrophoneEnabled());
+        Log.info("Server enabled:       " + cfg.isServerEnabled());
+        Log.info("Audio device:         '" + cfg.getAudioDevice() + "'");
+
+        if (!cfg.isServerEnabled() && !cfg.isMicrophoneEnabled()) {
+            Log.warn("Nothing to do: serverEnabled=false and microphoneEnabled=false");
+            return;
         }
 
         Path modelPath = resolveModelPath(cfg.getModelPath());
@@ -61,7 +107,7 @@ public final class Main {
             Log.error("Vosk model path is not a directory: " + modelPath);
             System.exit(1);
         }
-        Log.info("Vosk model directory exists (" + humanSize(dirSize(modelPath)) + ")");
+        Log.info("Vosk model directory exists");
 
         try {
             VoskEngine.init(modelPath.toString(), cfg.getSampleRate());
@@ -70,40 +116,83 @@ public final class Main {
             System.exit(1);
         }
 
-        HttpServer server;
-        try {
-            server = HttpServer.create(new InetSocketAddress(cfg.getPort()), 0);
-        } catch (IOException e) {
-            Log.error("Failed to bind port " + cfg.getPort() + ": " + e.getMessage(), e);
-            Log.error("Is another instance already running?");
-            System.exit(1);
-            return;
+        // TranscriptClient — если пересылаем или захватываем микрофон
+        if (cfg.isForwardToTranscript() || cfg.isMicrophoneEnabled()) {
+            TranscriptClient.init(cfg.getTranscriptServerUrl(), cfg.getDeviceName());
+        } else {
+            Log.info("TranscriptClient disabled "
+                    + "(forwardToTranscript=false, microphoneEnabled=false)");
         }
-        server.setExecutor(Executors.newCachedThreadPool());
 
-        server.createContext("/v1/tools/asr", new AsrHandler());
-        server.createContext("/health",       new HealthHandler());
-        server.createContext("/",             new RootHandler());
+        // Микрофон — если включён
+        MicrophoneCapture mic = null;
+        if (cfg.isMicrophoneEnabled()) {
+            mic = new MicrophoneCapture(cfg.getSampleRate(), cfg.getAudioDevice());
+            mic.start();
+        }
 
-        server.start();
+        // HTTP-сервер — если включён
+        ServerManager serverManager = new ServerManager();
+        if (cfg.isServerEnabled()) {
+            try {
+                serverManager.start(cfg.getPort());
+            } catch (IOException e) {
+                Log.error("Failed to start HTTP server: " + e.getMessage(), e);
+                if (mic != null) try { mic.stop(); } catch (Exception ignored) {}
+                TranscriptClient.close();
+                System.exit(1);
+                return;
+            }
+        }
+
         Log.info("========================================");
-        Log.info("  Ready on http://127.0.0.1:" + cfg.getPort());
-        Log.info("  POST /v1/tools/asr  — распознавание речи");
-        Log.info("  GET  /health        — статус");
-        Log.info("  GET  /              — справка");
+        if (cfg.isServerEnabled()) {
+            Log.info("  HTTP server ready on http://127.0.0.1:" + cfg.getPort());
+            Log.info("  POST /v1/tools/asr  — распознавание речи");
+            Log.info("  GET  /health        — статус");
+            Log.info("  GET  /              — справка");
+        }
+        if (cfg.isMicrophoneEnabled()) {
+            Log.info("  Microphone capture active");
+            Log.info("  → " + cfg.getTranscriptServerUrl()
+                    + " as '" + cfg.getDeviceName() + "'");
+        }
         Log.info("========================================");
 
+        final MicrophoneCapture micRef = mic;
+        final ServerManager serverRef = serverManager;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Shutting down...");
-            try {
-                server.stop(0);
-            } catch (Exception ignored) {}
+            if (micRef != null) try { micRef.stop(); } catch (Exception ignored) {}
+            if (serverRef != null) try { serverRef.stop(); } catch (Exception ignored) {}
+            TranscriptClient.close();
             VoskEngine.close();
             Log.info("Stopped.");
         }, "asr-shutdown"));
     }
 
-    private static Path resolveModelPath(String raw) {
+    // ============================================================
+    //  GUI-режим
+    // ============================================================
+
+    private static void runGuiMode() {
+        Log.info("Launching GUI...");
+        SwingUtilities.invokeLater(() -> {
+            try {
+                GuiApp app = new GuiApp();
+                app.setVisible(true);
+            } catch (Throwable t) {
+                Log.error("Failed to launch GUI: " + t.getMessage(), t);
+                System.exit(1);
+            }
+        });
+    }
+
+    // ============================================================
+    //  Helpers
+    // ============================================================
+
+    static Path resolveModelPath(String raw) {
         if (raw == null || raw.isBlank()) {
             raw = Config.DEFAULT_MODEL_PATH;
         }
@@ -112,31 +201,5 @@ public final class Main {
             p = Paths.get(System.getProperty("user.dir", ".")).resolve(p);
         }
         return p.normalize().toAbsolutePath();
-    }
-
-    private static long dirSize(Path dir) {
-        try (var stream = Files.walk(dir)) {
-            return stream
-                    .filter(Files::isRegularFile)
-                    .mapToLong(p -> {
-                        try {
-                            return Files.size(p);
-                        } catch (IOException e) {
-                            return 0L;
-                        }
-                    })
-                    .sum();
-        } catch (IOException e) {
-            return 0L;
-        }
-    }
-
-    private static String humanSize(long bytes) {
-        if (bytes < 1024) return bytes + " B";
-        double kb = bytes / 1024.0;
-        if (kb < 1024) return String.format("%.1f KB", kb);
-        double mb = kb / 1024.0;
-        if (mb < 1024) return String.format("%.1f MB", mb);
-        return String.format("%.2f GB", mb / 1024.0);
     }
 }

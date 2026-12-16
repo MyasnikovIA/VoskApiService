@@ -24,6 +24,11 @@ import java.util.Map;
  *
  * CORS: открыт (клиент проекта 1 может быть на другом origin).
  * Auth: Authorization: Bearer <key> (или x-api-key).
+ *
+ * Интеграция с проектом 2:
+ *   Если в config.json "forwardToTranscript": true, то после успешного
+ *   распознавания текст отправляется на TranscriptServer как
+ *   [RECOGNIZED][<deviceName>]text.
  */
 public final class AsrHandler implements HttpHandler {
 
@@ -35,7 +40,7 @@ public final class AsrHandler implements HttpHandler {
             String path = ex.getRequestURI().getPath();
             Log.info("<<< ВХОДЯЩИЙ ЗАПРОС: " + method + " " + path);
 
-            Log.info("Incoming request: " + method + " " + path); // <-- ДОБАВИТЬ ЭТО
+            Log.info("Incoming request: " + method + " " + path);
             if ("OPTIONS".equals(method)) {
                 Log.info("<<< CORS PREFLIGHT (OPTIONS)");
                 emptyOk(ex);
@@ -123,6 +128,9 @@ public final class AsrHandler implements HttpHandler {
                     ms,
                     file.filename == null ? "" : " [" + file.filename + "]"));
 
+            // ---- Интеграция с проектом 2: пересылка результата ----
+            forwardToTranscriptIfEnabled(text);
+
             // Response
             JSONObject resp = new JSONObject();
             resp.put("text", text);
@@ -138,6 +146,30 @@ public final class AsrHandler implements HttpHandler {
                 // заголовки уже отправлены — сделать ничего нельзя
             }
         }
+    }
+
+    /**
+     * Если в конфиге включён forwardToTranscript и есть текст —
+     * отправить его на TranscriptServer (проект 2) как RECOGNIZED.
+     * Не блокирует: TranscriptClient кладёт сообщение в очередь.
+     */
+    private static void forwardToTranscriptIfEnabled(String text) {
+        if (text == null || text.isEmpty()) return;
+        Config cfg;
+        try {
+            cfg = Config.get();
+        } catch (Exception e) {
+            return;
+        }
+        if (!cfg.isForwardToTranscript()) return;
+
+        TranscriptClient tc = TranscriptClient.get();
+        if (tc == null) {
+            Log.warn("forwardToTranscript=true, но TranscriptClient не инициализирован");
+            return;
+        }
+        tc.sendRecognized(text);
+        Log.debug("ASR → TranscriptServer: " + text.length() + " chars");
     }
 
     // ============================================================

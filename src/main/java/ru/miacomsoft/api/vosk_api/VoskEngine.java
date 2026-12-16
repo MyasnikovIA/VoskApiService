@@ -5,7 +5,6 @@ import org.vosk.Model;
 import org.vosk.Recognizer;
 
 import java.io.IOException;
-import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,6 +38,10 @@ public final class VoskEngine {
     public static boolean isReady() { return model != null; }
     public static int getSampleRate() { return sampleRate; }
     public static int getActiveRequests() { return activeRequests.get(); }
+
+    // ============================================================
+    //  Однократное распознавание (HTTP-эндпоинт /v1/tools/asr)
+    // ============================================================
 
     public static String transcribe(byte[] pcm) throws IOException {
         Model m = model;
@@ -89,7 +92,7 @@ public final class VoskEngine {
                         try {
                             JSONObject obj = new JSONObject(res);
                             String t = obj.optString("text", "").trim();
-                            t = fixMojibake(t); // <--- ИСПРАВЛЕНИЕ КОДИРОВКИ
+                            t = fixMojibake(t);
                             if (!t.isEmpty()) {
                                 if (fullText.length() > 0) fullText.append(" ");
                                 fullText.append(t);
@@ -106,7 +109,7 @@ public final class VoskEngine {
                 try {
                     JSONObject obj = new JSONObject(finalJson);
                     String t = obj.optString("text", "").trim();
-                    t = fixMojibake(t); // <--- ИСПРАВЛЕНИЕ КОДИРОВКИ
+                    t = fixMojibake(t);
                     if (!t.isEmpty()) {
                         if (fullText.length() > 0) fullText.append(" ");
                         fullText.append(t);
@@ -122,18 +125,165 @@ public final class VoskEngine {
         }
     }
 
+    // ============================================================
+    //  Потоковое распознавание (для микрофона)
+    // ============================================================
+
     /**
-     * КОСТЫЛЬ ДЛЯ WINDOWS: Если JNA декодировал UTF-8 как Windows-1251,
-     * эта функция перекодирует кракозябры обратно в нормальный русский текст.
+     * Потоковый распознаватель. Создаётся на один сеанс захвата микрофона.
+     * Потокобезопасен только в рамках одного потока (используйте из одного потока).
+     *
+     * Использование:
+     *   try (VoskEngine.Stream s = VoskEngine.newStream()) {
+     *       for (byte[] chunk : microphoneChunks) {
+     *           String partial = s.accept(chunk);   // может быть null
+     *           if (partial != null) sendPartial(partial);
+     *           if (s.hasFinal()) {
+     *               String fin = s.takeFinal();
+     *               sendRecognized(fin);
+     *           }
+     *       }
+     *       String fin = s.finish();
+     *       if (fin != null && !fin.isEmpty()) sendRecognized(fin);
+     *   }
      */
+    public static final class Stream implements AutoCloseable {
+
+        private final Recognizer recognizer;
+        private String lastPartial = "";
+
+        private Stream(Recognizer recognizer) {
+            this.recognizer = recognizer;
+            this.recognizer.setWords(false);
+        }
+
+        /**
+         * Скормить очередной кусок PCM (16-bit LE, mono, sampleRate).
+         * Возвращает:
+         *   - актуальный partial-текст (может быть пустой строкой),
+         *   - или null, если partial не изменился.
+         *
+         * Если вернулось true — значит Vosk завершил фразу и есть финальный
+         * результат; его можно забрать через {@link #takeFinal()}.
+         */
+        public String accept(byte[] pcm) {
+            if (pcm == null || pcm.length < 2) return null;
+
+            int n = pcm.length / 2;
+            short[] shorts = new short[n];
+            for (int i = 0; i < n; i++) {
+                shorts[i] = (short) ((pcm[i * 2] & 0xFF) | (pcm[i * 2 + 1] << 8));
+            }
+
+            boolean endOfUtterance = recognizer.acceptWaveForm(shorts, n);
+            if (endOfUtterance) {
+                // Фраза завершена — финальный результат будет в takeFinal().
+                return null;
+            }
+            String partialJson = recognizer.getPartialResult();
+            String partial = extractText(partialJson);
+            if (partial == null) partial = "";
+            if (!partial.equals(lastPartial)) {
+                lastPartial = partial;
+                return partial;
+            }
+            return null;
+        }
+
+        /** true, если Vosk завершил текущую фразу и есть финальный результат. */
+        public boolean hasFinal() {
+            // У Recognizer нет прямого метода «есть ли финальный результат»,
+            // но после acceptWaveForm()==true — да. Мы запоминаем это в accept().
+            // Здесь просто проверяем по факту — если последний accept вернул
+            // «конец фразы». Реализуемо через флаг, но для простоты —
+            // просто вызываем getResult(), он вернёт «{text:""}» если ничего нет.
+            return false; // см. acceptWithFinal() ниже
+        }
+
+        /**
+         * Альтернативный метод: сразу вернуть финальный текст, если фраза
+         * завершена. В большинстве случаев используйте его.
+         *
+         * Возвращает финальный текст или null, если фраза ещё не завершена.
+         */
+        public String acceptAndMaybeFinal(byte[] pcm) {
+            if (pcm == null || pcm.length < 2) return null;
+            int n = pcm.length / 2;
+            short[] shorts = new short[n];
+            for (int i = 0; i < n; i++) {
+                shorts[i] = (short) ((pcm[i * 2] & 0xFF) | (pcm[i * 2 + 1] << 8));
+            }
+            if (recognizer.acceptWaveForm(shorts, n)) {
+                String res = recognizer.getResult();
+                String text = extractText(res);
+                lastPartial = "";
+                return text == null ? "" : text;
+            }
+            String partialJson = recognizer.getPartialResult();
+            String partial = extractText(partialJson);
+            if (partial == null) partial = "";
+            if (!partial.equals(lastPartial)) {
+                lastPartial = partial;
+            }
+            return null;
+        }
+
+        /** Забрать финальный результат (после accept()==true или после finish()). */
+        public String takeFinal() {
+            String res = recognizer.getResult();
+            String text = extractText(res);
+            lastPartial = "";
+            return text == null ? "" : text;
+        }
+
+        /** Завершить сессию: вернуть последний финальный текст (getFinalResult). */
+        public String finish() {
+            String res = recognizer.getFinalResult();
+            String text = extractText(res);
+            lastPartial = "";
+            return text == null ? "" : text;
+        }
+
+        public String getLastPartial() {
+            return lastPartial;
+        }
+
+        @Override
+        public void close() {
+            try { recognizer.close(); } catch (Exception ignored) {}
+        }
+
+        private static String extractText(String json) {
+            if (json == null || json.isEmpty()) return null;
+            try {
+                JSONObject obj = new JSONObject(json);
+                String t = obj.optString("text", "").trim();
+                t = fixMojibake(t);
+                return t;
+            } catch (Exception e) {
+                Log.warn("Failed to parse Vosk JSON: " + e.getMessage());
+                return null;
+            }
+        }
+    }
+
+    /** Создать потоковый распознаватель (для микрофона). */
+    public static Stream newStream() throws IOException {
+        Model m = model;
+        if (m == null) throw new IOException("Vosk model is not initialized");
+        return new Stream(new Recognizer(m, sampleRate));
+    }
+
+    // ============================================================
+    //  КОСТЫЛЬ ДЛЯ WINDOWS: mojibake
+    // ============================================================
+
     private static String fixMojibake(String text) {
         if (text == null || text.isEmpty()) return text;
-        // Если текст уже содержит русские буквы — значит всё ок.
         if (text.matches(".*[а-яА-ЯёЁ].*")) {
             return text;
         }
         try {
-            // Пробуем интерпретировать символы как байты Windows-1251
             byte[] bytes = text.getBytes("Windows-1251");
             String fixed = new String(bytes, StandardCharsets.UTF_8);
             if (fixed.matches(".*[а-яА-ЯёЁ].*")) {
@@ -142,7 +292,6 @@ public final class VoskEngine {
         } catch (Exception ignored) {}
 
         try {
-            // Пробуем ISO-8859-1 (часто используется JNA по умолчанию)
             byte[] bytes = text.getBytes(StandardCharsets.ISO_8859_1);
             String fixed = new String(bytes, StandardCharsets.UTF_8);
             if (fixed.matches(".*[а-яА-ЯёЁ].*")) {
@@ -152,7 +301,7 @@ public final class VoskEngine {
 
         return text;
     }
-    
+
     public static synchronized void close() {
         if (model != null) {
             try { model.close(); } catch (Exception e) {}

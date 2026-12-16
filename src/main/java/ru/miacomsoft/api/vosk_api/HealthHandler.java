@@ -13,6 +13,17 @@ import java.nio.charset.StandardCharsets;
  *
  * 200 { "status": "ok", "ready": true, "sampleRate": 16000, "activeRequests": 0 }
  * 503 { "status": "not ready", "ready": false }
+ *
+ * Дополнительно (если включена интеграция с проектом 2):
+ *   "transcript": {
+ *     "enabled": true,
+ *     "deviceName": "...",
+ *     "serverUrl": "http://localhost:8080",
+ *     "forwardToTranscript": true,
+ *     "microphoneEnabled": false,
+ *     "sentOk": 12,
+ *     "sentFailed": 0
+ *   }
  */
 public final class HealthHandler implements HttpHandler {
 
@@ -32,8 +43,30 @@ public final class HealthHandler implements HttpHandler {
         resp.put("ready", ready);
         resp.put("sampleRate", VoskEngine.getSampleRate());
         resp.put("activeRequests", VoskEngine.getActiveRequests());
-        if (Config.get() != null) {
-            resp.put("port", Config.get().getPort());
+
+        Config cfg = null;
+        try {
+            cfg = Config.get();
+        } catch (Exception ignored) {}
+
+        if (cfg != null) {
+            resp.put("port", cfg.getPort());
+
+            // ---- Статус интеграции с проектом 2 ----
+            JSONObject tr = new JSONObject();
+            boolean clientActive = TranscriptClient.get() != null;
+            tr.put("enabled", clientActive);
+            tr.put("deviceName", cfg.getDeviceName());
+            tr.put("serverUrl", cfg.getTranscriptServerUrl());
+            tr.put("forwardToTranscript", cfg.isForwardToTranscript());
+            tr.put("microphoneEnabled", cfg.isMicrophoneEnabled());
+
+            TranscriptClient tc = TranscriptClient.get();
+            if (tc != null) {
+                tr.put("sentOk", tc.getSentOk());
+                tr.put("sentFailed", tc.getSentFailed());
+            }
+            resp.put("transcript", tr);
         }
 
         byte[] b = resp.toString().getBytes(StandardCharsets.UTF_8);
