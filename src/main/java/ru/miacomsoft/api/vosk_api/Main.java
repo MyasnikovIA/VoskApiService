@@ -206,7 +206,7 @@ public final class Main {
     //  Helpers
     // ============================================================
 
-    static Path resolveModelPath(String raw) {
+    public static Path resolveModelPath(String raw) {
         if (raw == null || raw.isBlank()) {
             raw = Config.DEFAULT_MODEL_PATH;
         }
