@@ -1,4 +1,4 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.vosk;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;

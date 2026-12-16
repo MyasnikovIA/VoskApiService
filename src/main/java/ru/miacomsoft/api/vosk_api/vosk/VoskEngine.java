@@ -1,8 +1,10 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.vosk;
 
 import org.json.JSONObject;
 import org.vosk.Model;
 import org.vosk.Recognizer;
+import ru.miacomsoft.api.vosk_api.Config;
+import ru.miacomsoft.api.vosk_api.Log;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;

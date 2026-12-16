@@ -1,4 +1,8 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.device;
+
+import ru.miacomsoft.api.vosk_api.Log;
+import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
@@ -11,7 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Захват звука с микрофона / системного звука (loopback),
+ * Захват звука с микрофона (или Stereo Mix / Monitor of ...),
  * потоковое распознавание через VoskEngine.Stream и отправка
  * PARTIAL/RECOGNIZED сообщений на TranscriptServer (проект 2).
  *
@@ -19,8 +23,10 @@ import java.util.List;
  *   • выбор устройства по имени (audioDevice);
  *   • устройства, не поддерживающие 16k/16-bit/mono (Stereo Mix, Monitor of ...);
  *   • автоматический даунмикс стерео→моно и ресемплинг в sampleRate.
+ *
+ * Реализует AudioSource — используется в Main / GuiApp наравне с WasapiLoopback.
  */
-public final class MicrophoneCapture {
+public final class MicrophoneCapture implements AudioSource {
 
     private static final int CHUNK_MS = 100;
 
@@ -39,7 +45,9 @@ public final class MicrophoneCapture {
         this.audioDevice = audioDevice == null ? "" : audioDevice.trim();
     }
 
+    @Override
     public void start() {
+        running = true;
         thread = new Thread(this::runLoop, "microphone-capture");
         thread.setDaemon(true);
         thread.start();
@@ -47,6 +55,7 @@ public final class MicrophoneCapture {
                 + ", device='" + (audioDevice.isEmpty() ? "<default>" : audioDevice) + "')");
     }
 
+    @Override
     public void stop() {
         running = false;
         try {
@@ -59,6 +68,7 @@ public final class MicrophoneCapture {
         Log.info("MicrophoneCapture stopped");
     }
 
+    @Override
     public boolean isRunning() { return running && thread != null && thread.isAlive(); }
 
     // ------------------------------------------------------------
@@ -109,7 +119,6 @@ public final class MicrophoneCapture {
                     line = (TargetDataLine) AudioSystem.getLine(info);
                     line.open(preferred);
                 } else {
-                    // fallback: любая TargetDataLine в любом формате
                     line = openDefaultAnyFormat();
                     if (line == null) {
                         Log.error("MicrophoneCapture: no usable input device found");
@@ -145,8 +154,6 @@ public final class MicrophoneCapture {
             line.start();
             Log.info("MicrophoneCapture: line opened, capturing... format=" + actual);
 
-            // Размер чанка считаем по фактической частоте устройства,
-            // чтобы 100 мс звука — примерно одинаково по времени.
             int bytesPerSample = actual.getSampleSizeInBits() / 8;
             int frameSize = actual.getFrameSize();
             int srcRate = (int) actual.getSampleRate();
@@ -242,7 +249,7 @@ public final class MicrophoneCapture {
         try {
             Mixer mixer = AudioSystem.getMixer(mi);
 
-            // 1. Пробуем предпочтительный формат (16k mono 16-bit LE)
+            // 1. Предпочтительный формат (16k mono 16-bit LE)
             DataLine.Info preferredInfo = new DataLine.Info(TargetDataLine.class, preferred);
             if (mixer.isLineSupported(preferredInfo)) {
                 try {
@@ -252,7 +259,7 @@ public final class MicrophoneCapture {
                 } catch (Exception ignored) {}
             }
 
-            // 2. Пробуем любые форматы, которые поддерживает микшер
+            // 2. Любые форматы, которые поддерживает микшер
             Line.Info[] infos = mixer.getTargetLineInfo();
             for (Line.Info li : infos) {
                 if (!(li instanceof DataLine.Info)) continue;
@@ -267,7 +274,7 @@ public final class MicrophoneCapture {
                         return l;
                     } catch (Exception ignored) {}
                 }
-                // 3. Последний шанс — открыть с форматом по умолчанию
+                // 3. Последний шанс — формат по умолчанию
                 try {
                     TargetDataLine l = (TargetDataLine) mixer.getLine(dli);
                     l.open();
@@ -298,10 +305,6 @@ public final class MicrophoneCapture {
      * Привести произвольный PCM (16-bit signed, любое число каналов,
      * любая частота, LE/BE) к целевому формату: 16-bit signed LE mono
      * на частоте targetRate.
-     *
-     * Ограничение: поддерживаются только 16-bit сэмплы (Stereo Mix,
-     * Monitor of ..., BlackHole — почти всегда 16-bit или 24-bit;
-     * для 24-bit нужен отдельный код — здесь не реализовано).
      */
     private static byte[] convertToTargetFormat(byte[] raw, AudioFormat src, int targetRate) {
         int channels = src.getChannels();
@@ -310,9 +313,6 @@ public final class MicrophoneCapture {
         int bytesPerSample = src.getSampleSizeInBits() / 8;
 
         if (bytesPerSample != 2) {
-            // 8-bit / 24-bit / 32-bit — не поддерживаем в этой версии.
-            // Вернём как есть, чтобы не падать; распознавание, скорее всего,
-            // будет мусорным. Лучше явно залогировать.
             Log.warn("MicrophoneCapture: unsupported sample size "
                     + src.getSampleSizeInBits() + " bit — passthrough");
             return raw;
@@ -321,7 +321,6 @@ public final class MicrophoneCapture {
         int frames = raw.length / (bytesPerSample * channels);
         if (frames == 0) return new byte[0];
 
-        // 1) Декодируем в short[] (interleaved)
         short[] srcSamples = new short[frames * channels];
         for (int i = 0; i < srcSamples.length; i++) {
             int p = i * 2;
@@ -334,7 +333,6 @@ public final class MicrophoneCapture {
             srcSamples[i] = s;
         }
 
-        // 2) Даунмикс в моно
         short[] mono = new short[frames];
         if (channels == 1) {
             System.arraycopy(srcSamples, 0, mono, 0, frames);
@@ -348,7 +346,6 @@ public final class MicrophoneCapture {
             }
         }
 
-        // 3) Ресемплинг (линейная интерполяция)
         if (srcRate == targetRate) {
             return shortsToBytes(mono);
         }

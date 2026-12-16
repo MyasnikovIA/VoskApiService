@@ -1,7 +1,9 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.server;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
+import ru.miacomsoft.api.vosk_api.Config;
+import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
 
 import java.io.IOException;
 import java.io.OutputStream;

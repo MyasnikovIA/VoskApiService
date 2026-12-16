@@ -1,8 +1,13 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.server;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import org.json.JSONObject;
+import ru.miacomsoft.api.vosk_api.*;
+import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.vosk.MultipartParser;
+import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
+import ru.miacomsoft.api.vosk_api.vosk.WavReader;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

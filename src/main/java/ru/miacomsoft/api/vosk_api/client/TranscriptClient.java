@@ -1,4 +1,6 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.client;
+
+import ru.miacomsoft.api.vosk_api.Log;
 
 import java.io.IOException;
 import java.io.OutputStream;

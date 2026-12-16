@@ -1,4 +1,12 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.gui;
+
+import ru.miacomsoft.api.vosk_api.*;
+import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.device.AudioDeviceEntry;
+import ru.miacomsoft.api.vosk_api.device.AudioSource;
+import ru.miacomsoft.api.vosk_api.device.AudioSources;
+import ru.miacomsoft.api.vosk_api.server.ServerManager;
+import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 
 import javax.swing.*;
 import javax.swing.border.TitledBorder;
@@ -19,7 +27,7 @@ import java.util.List;
  *
  * Позволяет:
  *   1) выбрать путь к модели Vosk;
- *   2) выбрать входное аудиоустройство (микрофон);
+ *   2) выбрать источник звука: микрофон (MIC) или системный звук (LOOPBACK);
  *   3) указать имя устройства (deviceName — имя «автора» сообщений);
  *   4) указать адрес TranscriptServer (куда слать сообщения);
  *   5) включить/выключить HTTP-сервер /v1/tools/asr;
@@ -30,7 +38,7 @@ public final class GuiApp extends JFrame {
 
     // ---- Поля формы ----
     private JTextField modelPathField;
-    private JComboBox<String> audioDeviceCombo;
+    private JComboBox<AudioDeviceEntry> audioDeviceCombo;
     private JTextField deviceNameField;
     private JTextField transcriptUrlField;
     private JCheckBox serverEnabledCheck;
@@ -54,7 +62,7 @@ public final class GuiApp extends JFrame {
 
     // ---- Runtime ----
     private ServerManager serverManager;
-    private MicrophoneCapture micCapture;
+    private AudioSource audioSource;
     private boolean running = false;
     /** Путь модели, реально загруженной в VoskEngine (null = не загружена). */
     private String loadedModelPath = null;
@@ -87,7 +95,7 @@ public final class GuiApp extends JFrame {
     private void initUI() {
         setTitle("VoskApiService — панель управления");
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-        setSize(780, 660);
+        setSize(800, 680);
         setLocationRelativeTo(null);
         setLayout(new BorderLayout(10, 10));
 
@@ -141,7 +149,7 @@ public final class GuiApp extends JFrame {
 
     private JPanel buildAudioPanel() {
         JPanel p = new JPanel(new GridBagLayout());
-        p.setBorder(new TitledBorder("Источник звука (микрофон)"));
+        p.setBorder(new TitledBorder("Источник звука (микрофон или системный звук)"));
         GridBagConstraints c = new GridBagConstraints();
         c.insets = new Insets(3, 3, 3, 3);
         c.anchor = GridBagConstraints.WEST;
@@ -152,15 +160,17 @@ public final class GuiApp extends JFrame {
 
         c.gridx = 1; c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         audioDeviceCombo = new JComboBox<>();
-        // Кастомный рендерер: пустая строка → "(по умолчанию)"
+        // Рендерер: показывает displayLabel() (AudioDeviceEntry.toString() уже
+        // возвращает [MIC] ... / [LOOPBACK] ... / "(по умолчанию — микрофон)")
         audioDeviceCombo.setRenderer(new DefaultListCellRenderer() {
             @Override
             public Component getListCellRendererComponent(
                     JList<?> list, Object value, int index,
                     boolean isSelected, boolean cellHasFocus) {
                 super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
-                if (value == null || value.toString().isEmpty()) {
-                    setText("(по умолчанию)");
+                if (value instanceof AudioDeviceEntry) {
+                    AudioDeviceEntry e = (AudioDeviceEntry) value;
+                    setText(e.displayLabel());
                 }
                 return this;
             }
@@ -170,14 +180,23 @@ public final class GuiApp extends JFrame {
 
         c.gridx = 2; c.weightx = 0; c.fill = GridBagConstraints.NONE;
         refreshDevicesButton = new JButton("↻");
-        refreshDevicesButton.setToolTipText("Обновить список устройств");
+        refreshDevicesButton.setToolTipText(
+                "Обновить список устройств (микрофоны и устройства воспроизведения для loopback)");
         refreshDevicesButton.addActionListener(e -> refreshAudioDevices());
         p.add(refreshDevicesButton, c);
 
-        // Микрофон вкл/выкл
+        // Подсказка про loopback
         c.gridx = 0; c.gridy = 1; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
+        JLabel hint = new JLabel(
+                "LOOPBACK — это системный звук (наушники/динамики), захватывается через WASAPI без Stereo Mix.");
+        hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 11f));
+        hint.setForeground(Color.GRAY);
+        p.add(hint, c);
+
+        // Микрофон вкл/выкл
+        c.gridx = 0; c.gridy = 2; c.gridwidth = 3; c.fill = GridBagConstraints.HORIZONTAL;
         microphoneEnabledCheck = new JCheckBox(
-                "Захватывать микрофон (потоковое распознавание)");
+                "Захватывать звук с выбранного источника (потоковое распознавание)");
         p.add(microphoneEnabledCheck, c);
 
         return p;
@@ -315,22 +334,24 @@ public final class GuiApp extends JFrame {
         apiKeysField.setText(String.join(",", cfg.getApiKeys()));
         debugCheck.setSelected(cfg.isDebug());
 
-        String device = cfg.getAudioDevice();
-        if (device != null && !device.isEmpty()) {
-            ensureDeviceInCombo(device);
-            audioDeviceCombo.setSelectedItem(device);
-        } else {
-            audioDeviceCombo.setSelectedIndex(0);
-        }
-    }
-
-    private void ensureDeviceInCombo(String device) {
-        for (int i = 0; i < audioDeviceCombo.getItemCount(); i++) {
-            if (device.equals(audioDeviceCombo.getItemAt(i))) {
-                return;
+        // ---- Выбор источника звука ----
+        String audioCfg = cfg.getAudioDevice();
+        List<AudioDeviceEntry> all = collectComboEntries();
+        AudioDeviceEntry resolved = AudioSources.resolve(all, audioCfg);
+        if (resolved != null) {
+            // Если конфиг указывает на loopback-устройство, которого сейчас нет
+            // в системе — добавим его в combo (с id как именем), чтобы не потерять.
+            String resolvedCfg = resolved.toConfigString();
+            if (audioCfg != null && !audioCfg.isBlank()
+                    && !audioCfg.equals(resolvedCfg)
+                    && audioCfg.startsWith("loopback:")) {
+                AudioDeviceEntry missing = AudioDeviceEntry.fromConfigString(
+                        audioCfg, audioCfg.substring("loopback:".length()));
+                audioDeviceCombo.addItem(missing);
+                resolved = missing;
             }
+            audioDeviceCombo.setSelectedItem(resolved);
         }
-        audioDeviceCombo.addItem(device);
     }
 
     // ============================================================
@@ -353,20 +374,47 @@ public final class GuiApp extends JFrame {
         int result = fc.showOpenDialog(this);
         if (result == JFileChooser.APPROVE_OPTION) {
             modelPathField.setText(fc.getSelectedFile().getAbsolutePath());
-            // DocumentListener сам вызовет updateModelInfo()
         }
     }
 
+    /**
+     * Собрать актуальный список источников (MIC + LOOPBACK) и обновить combo.
+     * Сохраняет текущий выбор по config-строке (а не по объекту — объекты новые).
+     */
     private void refreshAudioDevices() {
-        String prev = (String) audioDeviceCombo.getSelectedItem();
-        audioDeviceCombo.removeAllItems();
-        List<String> devices = MicrophoneCapture.listInputDevices();
-        for (String d : devices) {
-            audioDeviceCombo.addItem(d);
+        String prevCfg = "";
+        Object sel = audioDeviceCombo.getSelectedItem();
+        if (sel instanceof AudioDeviceEntry) {
+            prevCfg = ((AudioDeviceEntry) sel).toConfigString();
         }
-        if (prev != null) {
-            ensureDeviceInCombo(prev);
-            audioDeviceCombo.setSelectedItem(prev);
+
+        audioDeviceCombo.removeAllItems();
+        List<AudioDeviceEntry> all = collectComboEntries();
+        for (AudioDeviceEntry e : all) {
+            audioDeviceCombo.addItem(e);
+        }
+
+        // Восстановить выбор
+        AudioDeviceEntry resolved = AudioSources.resolve(all, prevCfg);
+        if (resolved != null) {
+            audioDeviceCombo.setSelectedItem(resolved);
+        } else if (audioDeviceCombo.getItemCount() > 0) {
+            audioDeviceCombo.setSelectedIndex(0);
+        }
+    }
+
+    /**
+     * Собрать записи для combo: default + MIC + LOOPBACK.
+     * Использует AudioSources.listAll().
+     */
+    private List<AudioDeviceEntry> collectComboEntries() {
+        try {
+            return AudioSources.listAll();
+        } catch (Throwable t) {
+            Log.warn("GuiApp: AudioSources.listAll failed: " + t.getMessage());
+            List<AudioDeviceEntry> fallback = new ArrayList<>();
+            fallback.add(new AudioDeviceEntry("", "", AudioDeviceEntry.Type.MIC));
+            return fallback;
         }
     }
 
@@ -433,8 +481,11 @@ public final class GuiApp extends JFrame {
             transcriptUrl = transcriptUrl.substring(0, transcriptUrl.length() - 1);
         }
 
-        String audioDevice = (String) audioDeviceCombo.getSelectedItem();
-        if (audioDevice == null) audioDevice = "";
+        String audioConfigValue = "";
+        Object sel = audioDeviceCombo.getSelectedItem();
+        if (sel instanceof AudioDeviceEntry) {
+            audioConfigValue = ((AudioDeviceEntry) sel).toConfigString();
+        }
 
         List<String> apiKeys = new ArrayList<>();
         String keysRaw = apiKeysField.getText().trim();
@@ -463,7 +514,7 @@ public final class GuiApp extends JFrame {
                 forwardToTranscriptCheck.isSelected(),
                 microphoneEnabledCheck.isSelected(),
                 serverEnabledCheck.isSelected(),
-                audioDevice
+                audioConfigValue
         );
 
         Config.set(newCfg);
@@ -500,7 +551,7 @@ public final class GuiApp extends JFrame {
             JOptionPane.showMessageDialog(this,
                     "Включите хотя бы один режим:\n" +
                             "  • HTTP-сервер, или\n" +
-                            "  • захват микрофона.",
+                            "  • захват звука с выбранного источника.",
                     "Нечего запускать",
                     JOptionPane.WARNING_MESSAGE);
             return;
@@ -544,11 +595,22 @@ public final class GuiApp extends JFrame {
             TranscriptClient.init(cfg.getTranscriptServerUrl(), cfg.getDeviceName());
         }
 
-        // ---- Microphone ----
-        micCapture = null;
+        // ---- Источник звука (MIC или LOOPBACK) ----
+        audioSource = null;
         if (cfg.isMicrophoneEnabled()) {
-            micCapture = new MicrophoneCapture(cfg.getSampleRate(), cfg.getAudioDevice());
-            micCapture.start();
+            try {
+                audioSource = AudioSources.createFromConfigString(
+                        cfg.getAudioDevice(), cfg.getSampleRate());
+                audioSource.start();
+                Log.info("GuiApp: audio source started: " + cfg.getAudioDevice());
+            } catch (Throwable t) {
+                Log.error("GuiApp: cannot start audio source: " + t.getMessage(), t);
+                JOptionPane.showMessageDialog(this,
+                        "Не удалось запустить источник звука:\n" + t.getMessage(),
+                        "Ошибка",
+                        JOptionPane.ERROR_MESSAGE);
+                audioSource = null;
+            }
         }
 
         // ---- HTTP-сервер ----
@@ -558,8 +620,10 @@ public final class GuiApp extends JFrame {
                 serverManager.start(cfg.getPort());
             } catch (IOException e) {
                 Log.error("GuiApp: HTTP server start failed: " + e.getMessage(), e);
-                if (micCapture != null) try { micCapture.stop(); } catch (Exception ignored) {}
-                micCapture = null;
+                if (audioSource != null) {
+                    try { audioSource.stop(); } catch (Exception ignored) {}
+                    audioSource = null;
+                }
                 TranscriptClient.close();
                 JOptionPane.showMessageDialog(this,
                         "Не удалось запустить HTTP-сервер на порту " + cfg.getPort()
@@ -589,15 +653,10 @@ public final class GuiApp extends JFrame {
         Log.info("GuiApp: service stopped");
     }
 
-    /**
-     * Останавливает HTTP-сервер и микрофон, закрывает TranscriptClient.
-     * Модель Vosk НЕ выгружается — чтобы повторный запуск с той же моделью
-     * был мгновенным. Если путь изменится — startService() перезагрузит.
-     */
     private void stopServiceQuietly() {
-        if (micCapture != null) {
-            try { micCapture.stop(); } catch (Exception ignored) {}
-            micCapture = null;
+        if (audioSource != null) {
+            try { audioSource.stop(); } catch (Exception ignored) {}
+            audioSource = null;
         }
         if (serverManager != null) {
             try { serverManager.stop(); } catch (Exception ignored) {}
@@ -632,7 +691,9 @@ public final class GuiApp extends JFrame {
             modes.add("HTTP :" + cfg.getPort());
         }
         if (cfg.isMicrophoneEnabled()) {
-            modes.add("MIC → " + cfg.getTranscriptServerUrl());
+            String src = cfg.getAudioDevice();
+            if (src == null || src.isBlank()) src = "microphone(default)";
+            modes.add("SRC → " + cfg.getTranscriptServerUrl());
         }
         if (cfg.isForwardToTranscript()) {
             modes.add("FORWARD → " + cfg.getTranscriptServerUrl());

@@ -1,6 +1,7 @@
-package ru.miacomsoft.api.vosk_api;
+package ru.miacomsoft.api.vosk_api.server;
 
 import com.sun.net.httpserver.HttpServer;
+import ru.miacomsoft.api.vosk_api.Log;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;

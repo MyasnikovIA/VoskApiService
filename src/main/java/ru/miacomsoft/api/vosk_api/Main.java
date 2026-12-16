@@ -1,5 +1,13 @@
 package ru.miacomsoft.api.vosk_api;
 
+import ru.miacomsoft.api.vosk_api.client.TranscriptClient;
+import ru.miacomsoft.api.vosk_api.device.AudioSource;
+import ru.miacomsoft.api.vosk_api.device.AudioSources;
+import ru.miacomsoft.api.vosk_api.device.WasapiLoopback;
+import ru.miacomsoft.api.vosk_api.gui.GuiApp;
+import ru.miacomsoft.api.vosk_api.server.ServerManager;
+import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
+
 import javax.swing.SwingUtilities;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -12,19 +20,12 @@ import java.nio.file.Paths;
  * Режимы:
  *   • СЕРВЕРНЫЙ — если в командной строке передан хотя бы один аргумент
  *     (путь к config.json или --key=value оверрайды).
- *     Запускает headless-сервис (HTTP + опционально микрофон).
+ *     Запускает headless-сервис (HTTP + опционально захват звука).
  *
  *   • GUI — если аргументов нет вообще.
  *     Открывает Swing-окно (GuiApp), в котором можно выбрать модель,
- *     источник звука, имя устройства, адрес TranscriptServer и
- *     включить/выключить HTTP-сервер.
- *
- * Оверрайды через CLI (в серверном режиме):
- *   --port=8088  --modelPath=/path  --deviceName=my-pc
- *   --transcriptServerUrl=http://host:8080
- *   --forwardToTranscript=true  --microphoneEnabled=true
- *   --serverEnabled=true  --audioDevice="USB Microphone"
- *   --apiKeys=k1,k2  --maxBodyBytes=...  --sampleRate=16000  --debug=true
+ *     источник звука (микрофон или системный звук/loopback), имя устройства,
+ *     адрес TranscriptServer и включить/выключить HTTP-сервер.
  */
 public final class Main {
 
@@ -82,9 +83,11 @@ public final class Main {
         Log.info("Device name:          " + cfg.getDeviceName());
         Log.info("Transcript server:    " + cfg.getTranscriptServerUrl());
         Log.info("Forward to transcript:" + cfg.isForwardToTranscript());
-        Log.info("Microphone enabled:   " + cfg.isMicrophoneEnabled());
+        Log.info("Audio capture enabled:" + cfg.isMicrophoneEnabled());
         Log.info("Server enabled:       " + cfg.isServerEnabled());
-        Log.info("Audio device:         '" + cfg.getAudioDevice() + "'");
+        Log.info("Audio source:         '" + cfg.getAudioDevice() + "'");
+        Log.info("WASAPI loopback:      "
+                + (WasapiLoopback.isSupported() ? "supported" : "not supported"));
 
         if (!cfg.isServerEnabled() && !cfg.isMicrophoneEnabled()) {
             Log.warn("Nothing to do: serverEnabled=false and microphoneEnabled=false");
@@ -116,7 +119,7 @@ public final class Main {
             System.exit(1);
         }
 
-        // TranscriptClient — если пересылаем или захватываем микрофон
+        // TranscriptClient — если пересылаем или захватываем звук
         if (cfg.isForwardToTranscript() || cfg.isMicrophoneEnabled()) {
             TranscriptClient.init(cfg.getTranscriptServerUrl(), cfg.getDeviceName());
         } else {
@@ -124,11 +127,22 @@ public final class Main {
                     + "(forwardToTranscript=false, microphoneEnabled=false)");
         }
 
-        // Микрофон — если включён
-        MicrophoneCapture mic = null;
+        // Источник звука (MIC или LOOPBACK) — если включён
+        AudioSource source = null;
         if (cfg.isMicrophoneEnabled()) {
-            mic = new MicrophoneCapture(cfg.getSampleRate(), cfg.getAudioDevice());
-            mic.start();
+            try {
+                source = AudioSources.createFromConfigString(
+                        cfg.getAudioDevice(), cfg.getSampleRate());
+                source.start();
+                Log.info("AudioSource started: type="
+                        + (source instanceof WasapiLoopback ? "LOOPBACK" : "MIC")
+                        + ", spec='" + cfg.getAudioDevice() + "'");
+            } catch (Throwable t) {
+                Log.error("Failed to start audio source: " + t.getMessage(), t);
+                TranscriptClient.close();
+                System.exit(1);
+                return;
+            }
         }
 
         // HTTP-сервер — если включён
@@ -138,7 +152,7 @@ public final class Main {
                 serverManager.start(cfg.getPort());
             } catch (IOException e) {
                 Log.error("Failed to start HTTP server: " + e.getMessage(), e);
-                if (mic != null) try { mic.stop(); } catch (Exception ignored) {}
+                if (source != null) try { source.stop(); } catch (Exception ignored) {}
                 TranscriptClient.close();
                 System.exit(1);
                 return;
@@ -153,17 +167,17 @@ public final class Main {
             Log.info("  GET  /              — справка");
         }
         if (cfg.isMicrophoneEnabled()) {
-            Log.info("  Microphone capture active");
+            Log.info("  Audio capture active");
             Log.info("  → " + cfg.getTranscriptServerUrl()
                     + " as '" + cfg.getDeviceName() + "'");
         }
         Log.info("========================================");
 
-        final MicrophoneCapture micRef = mic;
+        final AudioSource sourceRef = source;
         final ServerManager serverRef = serverManager;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Shutting down...");
-            if (micRef != null) try { micRef.stop(); } catch (Exception ignored) {}
+            if (sourceRef != null) try { sourceRef.stop(); } catch (Exception ignored) {}
             if (serverRef != null) try { serverRef.stop(); } catch (Exception ignored) {}
             TranscriptClient.close();
             VoskEngine.close();
