@@ -249,7 +249,7 @@ public final class GuiApp extends JFrame {
 
     private JPanel buildTranscriptPanel() {
         JPanel p = new JPanel(new GridBagLayout());
-        p.setBorder(new TitledBorder("Стенограф (проект 2)"));
+        p.setBorder(new TitledBorder("Стенограф (Server_message)"));
         GridBagConstraints c = new GridBagConstraints();
         c.insets = new Insets(3, 3, 3, 3);
         c.anchor = GridBagConstraints.WEST;

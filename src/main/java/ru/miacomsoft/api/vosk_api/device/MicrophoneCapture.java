@@ -17,7 +17,7 @@ import java.util.List;
 /**
  * Захват звука с микрофона (или Stereo Mix / Monitor of ...),
  * потоковое распознавание через VoskEngine.Stream и отправка
- * PARTIAL/RECOGNIZED сообщений на TranscriptServer (проект 2).
+ * PARTIAL/RECOGNIZED сообщений на TranscriptServer (Server_message.git).
  *
  * Поддерживает:
  *   • выбор устройства по имени (audioDevice);

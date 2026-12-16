@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Клиент для отправки сообщений на TranscriptServer (проект 2).
+ * Клиент для отправки сообщений на TranscriptServer (Server_message.git).
  *
  * Формат сообщения (как его ждёт TranscriptHandler в проекте 2):
  *   [PARTIAL][<deviceName>]<text>
