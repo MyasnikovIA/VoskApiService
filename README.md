@@ -30,11 +30,15 @@ REST-сервис на Java 21, оборачивающий офлайн-движ
 Два режима запуска:
 
 - **GUI-режим** — запускается **без аргументов**. Открывается окно с настройками:
-  путь к модели, выбор микрофона, имя устройства, адрес `TranscriptServer`,
-  галочки «включить HTTP-сервер» и «захватывать микрофон».
+  карточки каналов (источники звука), параметры HTTP-сервера, адрес `TranscriptServer`.
 - **Серверный режим** — запускается, если передан **хотя бы один аргумент**
-  (позиционный путь к `config.json` или оверрайды `--key=value`).
-  Работает headless: HTTP-сервер + опционально микрофон.
+  (любой, не имеет значения). Работает headless: HTTP-сервер + опционально
+  захват звука.
+
+> Путь к `config.json` задаётся системным свойством `-Dconfig=/abs/path.json`.
+> Позиционные аргументы **не** являются путём к `config.json` — они лишь
+> включают серверный режим. Без `-Dconfig` файл ищется рядом с `.jar`,
+> затем в рабочем каталоге, иначе создаётся по умолчанию.
 
 ---
 
@@ -47,6 +51,8 @@ REST-сервис на Java 21, оборачивающий офлайн-движ
     - [Серверный режим (с аргументами)](#серверный-режим-с-аргументами)
     - [CLI-оверрайды](#cli-оверрайды)
 - [Конфигурация](#конфигурация)
+- [Многоканальный режим (channels)](#многоканальный-режим-channels)
+- [Источники звука](#источники-звука)
 - [HTTP API](#http-api)
 - [Интеграция с проектом 2 (TranscriptServer)](#интеграция-с-проектом-2-transcriptserver)
 - [Архитектура](#архитектура)
@@ -59,19 +65,30 @@ REST-сервис на Java 21, оборачивающий офлайн-движ
 - **Полностью офлайн** — распознавание локально через Vosk.
 - **Два режима запуска**: GUI (без аргументов) и серверный (с аргументами).
 - **CLI-оверрайды** `--key=value` — переопределяют значения из `config.json`
-  без правки файла (удобно для запуска в Docker / systemd / на разных портах).
-- **GUI-панель управления** — выбор модели, микрофона, имени устройства,
-  адреса `TranscriptServer`, вкл/выкл HTTP-сервера и захвата микрофона.
+  без правки файла.
+- **Многоканальный захват** — массив `channels` в `config.json` и карточки в GUI.
+  Каждый канал: **своя копия модели Vosk**, **свой источник звука**,
+  **своё `deviceName`**.
+- **Три типа источников звука**:
+    - `MIC` — микрофон / Stereo Mix / Monitor of … / BlackHole;
+    - `LOOPBACK` — весь звук с устройства воспроизведения (WASAPI, Windows);
+    - `PROCESS` — звук конкретного процесса (Application Loopback API, Windows 10 2004+).
+- **GUI-панель управления** — карточки каналов, выбор модели, выбор источника
+  звука (с фильтрацией по вводу), имя устройства, адрес `TranscriptServer`,
+  вкл/выкл HTTP-сервера.
 - **Сохранение настроек в `config.json`** из GUI (кнопка «Сохранить»).
 - **Поддержка WAV и raw PCM**, валидация формата (PCM mono 16-bit).
 - **Ограничение длины аудио** — 120 секунд.
 - **Ограничение размера запроса** — 256 МБ по умолчанию.
 - **Аутентификация** — `Authorization: Bearer` или `x-api-key`.
 - **CORS** — открыт.
-- **Health-check** — `/health` со статусом и статистикой интеграции.
+- **Health-check** — `/health` со статусом, платформенными возможностями и
+  статистикой интеграции.
 - **Логи с уровнями** — `INFO/WARN/ERROR/DEBUG`.
-- **Интеграция с проектом 2** — пересылка результатов в `TranscriptServer`.
-- **Захват микрофона** — опционально, с выбором устройства по имени.
+- **Интеграция с проектом 2** — пересылка результатов в `TranscriptServer`
+  (`[PARTIAL]` / `[RECOGNIZED]`).
+- **Определение версии Windows** через `ntdll!RtlGetVersion` — платформа,
+  build, поддержка `device-loopback` и `process-loopback`.
 
 ---
 
@@ -84,6 +101,8 @@ REST-сервис на Java 21, оборачивающий офлайн-движ
     - `vosk-0.3.45.jar`
     - `jna-5.13.0.jar`
 - **Для GUI-режима** — графическое окружение (X11 / Windows / macOS).
+- **Для `process:`-захвата** — Windows 10 версии 2004 (build **19041**) или новее.
+- **Для `loopback:`-захвата** — Windows с WASAPI (любая версия).
 - **Для захвата микрофона** — микрофон и работающий `TranscriptServer`.
 
 ---
@@ -117,52 +136,77 @@ java -cp "VoskApiService.jar;lib/*" ^
 Открывается окно:
 
 ```
-┌─ VoskApiService — панель управления ─────────────────────────────┐
-│                                                                  │
-│  ┌─ Модель Vosk ──────────────────────────────────────────────┐  │
-│  │ [C:/.../vosk-model-small-ru-0.22           ] [ Обзор... ]  │  │
-│  │ ✓ Модель найдена                                           │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌─ Источник звука (микрофон) ────────────────────────────────┐  │
-│  │ Устройство: [(по умолчанию) ▼] [↻]                         │  │
-│  │ [ ] Захватывать микрофон (потоковое распознавание)         │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌─ Стенограф (Server_message.git) ─────────────────────────────────────┐  │
-│  │ Имя устройства: [my-pc              ]                      │  │
-│  │ Адрес сервера:  [http://localhost:8080]                    │  │
-│  │ [ ] Пересылать результат POST /v1/tools/asr в стенограф    │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌─ HTTP-сервер ──────────────────────────────────────────────┐  │
-│  │ [x] Включить HTTP-сервер /v1/tools/asr                     │  │
-│  │ Порт:     [8087]                                           │  │
-│  │ API-ключи:[               ]                                │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌─ Дополнительно ────────────────────────────────────────────┐  │
-│  │ [ ] DEBUG-логи                                             │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ● Готово к запуску                                              │
-│                                       [💾 Сохранить] [▶ Запустить] [■ Остановить] │
-└──────────────────────────────────────────────────────────────────┘
+┌─ VoskApiService — панель управления ─────────────────────────────────────┐
+│                                                                          │
+│  ┌─ Каналы распознавания (источники звука) ─────────────────────────────┐│
+│  │ Каждая карточка — отдельный поток: своя модель Vosk, свой источник   ││
+│  │ звука и своё имя для TranscriptServer.         [+ Добавить канал]    ││
+│  │                                                                      ││
+│  │  ┌─ Канал #1 ──────────────────────────────────────────────────────┐ ││
+│  │  │ Модель Vosk: [C:/.../vosk-model-ru-0.10      ] [Обзор...]       │ ││
+│  │  │ ✓ Модель найдена (будет загружена в отдельном экземпляре)       │ ││
+│  │  │ Источник звука: [[LOOPBACK] Динамики ▼] [↻]                     │ ││
+│  │  │ Имя устройства: [Динамики        ] [x] Включён [✕]              │ ││
+│  │  └─────────────────────────────────────────────────────────────────┘ ││
+│  │                                                                      ││
+│  │  ┌─ Канал #2 ──────────────────────────────────────────────────────┐ ││
+│  │  │ Модель Vosk: [C:/.../vosk-model-small-ru-0.22] [Обзор...]       │ ││
+│  │  │ ✓ Модель найдена                                                │ ││
+│  │  │ Источник звука: [[MIC] Микрофон (USB Microphone) ▼] [↻]         │ ││
+│  │  │ Имя устройства: [MIC             ] [x] Включён [✕]              │ ││
+│  │  └─────────────────────────────────────────────────────────────────┘ ││
+│  └──────────────────────────────────────────────────────────────────────┘│
+│                                                                          │
+│  ┌─ Стенограф (Server_message) ─────────────────────────────────────────┐│
+│  │ Имя устройства (для HTTP-пересылки): [my-pc            ]             ││
+│  │ Адрес сервера:                       [http://localhost:8080]         ││
+│  │ [ ] Пересылать результат POST /v1/tools/asr в стенограф              ││
+│  └──────────────────────────────────────────────────────────────────────┘│
+│                                                                          │
+│  ┌─ HTTP-сервер ────────────────────────────────────────────────────────┐│
+│  │ [x] Включить HTTP-сервер /v1/tools/asr                               ││
+│  │ Порт:       [8087]                                                   ││
+│  │ API-ключи:  [                ]                                       ││
+│  └──────────────────────────────────────────────────────────────────────┘│
+│                                                                          │
+│  ┌─ Дополнительно ──────────────────────────────────────────────────────┐│
+│  │ [ ] DEBUG-логи                                                       ││
+│  └──────────────────────────────────────────────────────────────────────┘│
+│                                                                          │
+│  ● Сервис работает                                                       │
+│  Режимы: HTTP :8087 | Каналы: 2 | FORWARD → http://localhost:8080        │
+│                          [💾 Сохранить] [▶ Запустить] [■ Остановить]     │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Что делает GUI:**
-- **Обзор...** — выбор каталога модели через файловый диалог.
-- **↻** — обновить список входных аудиоустройств.
+
+- **+ Добавить канал** — добавить карточку канала.
+- В карточке:
+    - **Обзор...** — выбор каталога модели через файловый диалог;
+    - индикатор состояния модели обновляется на лету (`✓` / `✗` / `⚠`);
+    - **Фильтруемый выпадающий список** источников звука — начните печатать
+      для фильтрации, `▼` / `↓` открывают полный список, `↑/↓/Enter/Esc`
+      работают с клавиатуры;
+    - **↻** — обновить список источников звука (общий список для всех карточек);
+    - **Имя устройства** — уходит в `TranscriptServer` в сообщениях этого канала;
+    - **Включён** — галочка; снятая карточка не запускается;
+    - **✕** — удалить карточку.
+- **Имя устройства (для HTTP-пересылки)** — `deviceName` для `forwardToTranscript`
+  (`POST /v1/tools/asr`); у каждого канала своё имя в карточке.
+- **Пересылать результат POST /v1/tools/asr в стенограф** — глобальная галочка
+  `forwardToTranscript`.
+- **Включить HTTP-сервер /v1/tools/asr** — глобальная галочка `serverEnabled`.
 - **💾 Сохранить** — собрать значения из полей и записать в `config.json`.
-- **▶ Запустить** — сохранить настройки, загрузить модель Vosk,
-  поднять HTTP-сервер (если включён) и/или запустить захват микрофона.
-- **■ Остановить** — остановить HTTP-сервер и микрофон (модель Vosk
-  остаётся загруженной; при смене пути к модели и повторном запуске —
-  перезагружается).
+- **▶ Запустить** — сохранить настройки, загрузить модели Vosk, поднять
+  HTTP-сервер (если включён) и запустить `MultiChannelManager` со всеми
+  включёнными карточками.
+- **■ Остановить** — остановить HTTP-сервер и `MultiChannelManager`
+  (модель Vosk для HTTP остаётся загруженной).
 - При закрытии окна настройки автоматически сохраняются в `config.json`.
 
-Индикатор модели (`✓ Модель найдена` / `✗ Каталог не существует` / `⚠ ...`)
-обновляется на лету при редактировании пути.
+> В GUI-режиме одиночный захват микрофона (`microphoneEnabled`) заменён на
+> карточки каналов. При сохранении из GUI `microphoneEnabled` всегда `false`.
 
 ### Серверный режим (с аргументами)
 
@@ -170,10 +214,14 @@ java -cp "VoskApiService.jar;lib/*" ^
 java -cp "VoskApiService.jar:lib/*" \
      -Djna.encoding=UTF-8 \
      ru.miacomsoft.api.vosk_api.Main \
-     /path/to/config.json
+     server
 ```
 
-или с оверрайдами:
+Серверный режим **не открывает окно** — работает в консоли. Параметры берутся
+из `config.json` (через `-Dconfig=...` или поиск рядом с jar / в cwd), а
+`--key=value` переопределяют их на время запуска.
+
+С оверрайдами:
 
 ```bash
 java -cp "VoskApiService.jar:lib/*" \
@@ -186,13 +234,20 @@ java -cp "VoskApiService.jar:lib/*" \
      --audioDevice="USB Microphone"
 ```
 
-Серверный режим **не открывает окно** — работает в консоли.
+С явным `config.json`:
+
+```bash
+java -Dconfig=/etc/vosk-api/config.json \
+     -cp "VoskApiService.jar:lib/*" \
+     ru.miacomsoft.api.vosk_api.Main \
+     --port=9000
+```
 
 ### CLI-оверрайды
 
-Работают только в серверном режиме (при наличии аргументов).
-Переопределяют значения из `config.json` **на время запуска**;
-файл `config.json` не изменяется.
+Работают **только в серверном режиме** (при наличии хотя бы одного аргумента).
+Переопределяют значения из `config.json` **на время запуска**; файл
+`config.json` не изменяется. `channels` через CLI не переопределяются.
 
 | Оверрайд | Пример | Описание |
 |---|---|---|
@@ -201,21 +256,15 @@ java -cp "VoskApiService.jar:lib/*" \
 | `--sampleRate=NNNN` | `--sampleRate=16000` | Частота дискретизации |
 | `--apiKeys=k1,k2` | `--apiKeys=secret1,secret2` | Список ключей через запятую (пусто = любой непустой) |
 | `--maxBodyBytes=NNNN` | `--maxBodyBytes=100000000` | Лимит тела запроса |
-| `--deviceName=name` | `--deviceName=room-1` | Имя устройства в сообщениях для проекта 2 |
+| `--deviceName=name` | `--deviceName=room-1` | Имя устройства в сообщениях для проекта 2 (и fallback для каналов) |
 | `--transcriptServerUrl=url` | `--transcriptServerUrl=http://host:8080` | URL `TranscriptServer` |
 | `--forwardToTranscript=true\|false` | `--forwardToTranscript=true` | Пересылать ли результаты HTTP-запросов |
-| `--microphoneEnabled=true\|false` | `--microphoneEnabled=true` | Захватывать ли микрофон |
+| `--microphoneEnabled=true\|false` | `--microphoneEnabled=true` | Одиночный захват микрофона (если каналов нет) |
 | `--serverEnabled=true\|false` | `--serverEnabled=false` | Запускать ли HTTP-сервер |
-| `--audioDevice=name` | `--audioDevice=USB Microphone` | Имя входного аудиоустройства |
+| `--audioDevice=name` | `--audioDevice=USB Microphone` | Имя входного аудиоустройства для одиночного режима |
 | `--debug=true\|false` | `--debug=true` | DEBUG-логи |
 
 Булевы значения: `true/1/yes/on` и `false/0/no/off` (case-insensitive).
-
-Позиционный аргумент без `-` — путь к `config.json`:
-
-```bash
-java -cp ... Main /etc/vosk-api/config.json --port=9000
-```
 
 ---
 
@@ -241,6 +290,24 @@ java -cp ... Main /etc/vosk-api/config.json --port=9000
   "serverEnabled": true,
   "audioDevice": "",
 
+  // ---- Многоканальный захват ----
+  // Если массив не пуст и есть хотя бы одна enabled-карточка,
+  // запускается многоканальный режим; иначе — одиночный (microphoneEnabled).
+  "channels": [
+    {
+      "modelPath": "C:/models/vosk-model-ru-0.10",
+      "audioDevice": "loopback:{0.0.0.00000000}.{75782296-5815-49a4-b35a-3d283b947226}",
+      "deviceName": "Динамики",
+      "enabled": true
+    },
+    {
+      "modelPath": "C:/models/vosk-model-small-ru-0.22",
+      "audioDevice": "mic:Микрофон (USB Microphone)",
+      "deviceName": "MIC",
+      "enabled": true
+    }
+  ],
+
   "debug": false
 }
 ```
@@ -248,21 +315,103 @@ java -cp ... Main /etc/vosk-api/config.json --port=9000
 | Параметр | По умолчанию | Описание |
 |---|---|---|
 | `port` | `8087` | Порт HTTP-сервера |
-| `modelPath` | `DEFAULT_MODEL_PATH` | Путь к модели Vosk |
+| `modelPath` | `DEFAULT_MODEL_PATH` | Путь к модели Vosk (HTTP-сервер + fallback для каналов) |
 | `sampleRate` | `16000` | Частота дискретизации (Гц) |
 | `apiKeys` | `[]` | Допустимые ключи. `[]` — любой непустой ключ |
 | `maxBodyBytes` | `268435456` | Лимит тела запроса (256 МБ) |
-| `deviceName` | имя хоста / `vosk-api-server` | Имя «устройства» в сообщениях для проекта 2 |
+| `deviceName` | имя хоста / `vosk-api-server` | Имя «устройства» для HTTP-пересылки; fallback для `channels[i].deviceName` |
 | `transcriptServerUrl` | `http://localhost:8080` | URL `TranscriptServer` |
 | `forwardToTranscript` | `false` | Пересылать ли результаты `/v1/tools/asr` в проект 2 |
-| `microphoneEnabled` | `false` | Запускать ли захват микрофона |
-| `serverEnabled` | `true` | Запускать ли HTTP-сервер (в GUI — галочка) |
-| `audioDevice` | `""` | Имя входного аудиоустройства. `""` — по умолчанию |
+| `microphoneEnabled` | `false` | Одиночный захват микрофона (используется, только если нет enabled-каналов) |
+| `serverEnabled` | `true` | Запускать ли HTTP-сервер |
+| `audioDevice` | `""` | Источник звука для одиночного режима |
+| `channels` | `[]` | Массив карточек многоканального захвата (см. ниже) |
 | `debug` | `false` | DEBUG-логи |
 
 > При запуске из GUI кнопка «Сохранить» записывает `config.json` **без комментариев**
-> (чистый JSON). Комментарии из исходного шаблона при этом теряются — это нормально,
-> они нужны только как подсказка при первом создании файла.
+> (чистый JSON). Комментарии из исходного шаблона при этом теряются.
+
+---
+
+## Многоканальный режим (channels)
+
+Сервис поддерживает **параллельный захват звука из нескольких источников**
+одновременно. Каждый канал — это:
+
+- **своя копия модели Vosk** (загружается через `VoskEngine.createInstance` —
+  даже при одинаковом `modelPath` два канала откроют две независимые модели
+  в памяти);
+- **свой источник звука** (`mic:...` / `loopback:...` / `process:...`);
+- **своё имя устройства** для отправки в `TranscriptServer` —
+  `[RECOGNIZED][<deviceName>]text`;
+- **свой `VoskEngine.Stream`** — распознавание идёт в отдельных потоках
+  без взаимных блокировок.
+
+### Схема `channels` в `config.json`
+
+```jsonc
+"channels": [
+  {
+    "modelPath": "C:/models/vosk-model-ru-0.10",
+    "audioDevice": "loopback:{0.0.0.00000000}.{75782296-5815-49a4-b35a-3d283b947226}",
+    "deviceName": "Динамики",
+    "enabled": true
+  },
+  {
+    "modelPath": "C:/models/vosk-model-small-ru-0.22",
+    "audioDevice": "mic:Микрофон (USB Microphone)",
+    "deviceName": "MIC",
+    "enabled": true
+  }
+]
+```
+
+| Поле | Описание |
+|---|---|
+| `modelPath` | Каталог модели Vosk. Если пусто — берётся глобальный `modelPath`. |
+| `audioDevice` | Источник звука: `""` / `mic:<name>` / `loopback:<endpointId>` / `process:<pid>`. |
+| `deviceName` | Имя, под которым текст уходит в `TranscriptServer`. Если пусто — `deviceName + "-ch" + (i+1)`. |
+| `enabled` | Галочка «включён». `false` — канал не запускается. |
+
+### Выбор режима
+
+`Main.runServerMode` / `GuiApp.startService`:
+
+1. Если `channels` содержит **хотя бы одну** карточку с `enabled: true` —
+   запускается **многоканальный режим** через `MultiChannelManager`.
+2. Иначе, если `microphoneEnabled: true` — одиночный захват микрофона
+   (`MicrophoneCapture`, статический `VoskEngine`).
+   *В GUI-режиме этого пункта нет — только каналы.*
+3. Иначе — захват звука не ведётся (остаётся только HTTP-сервер).
+
+### Общий TranscriptClient
+
+Все каналы используют **один** `TranscriptClient` (одна очередь, один
+HTTP-воркер). Имя устройства передаётся **на уровне сообщения** —
+перегрузка `sendRecognized(text, deviceName)` / `sendPartial(text, deviceName)`.
+Поэтому `[RECOGNIZED][Динамики]...` и `[RECOGNIZED][MIC]...` не путаются.
+
+### Память
+
+Каждый канал = своя модель Vosk в памяти.
+`vosk-model-small-ru-0.22` (~50 МБ) — 2 канала ≈ 100 МБ.
+`vosk-model-ru-0.10` (~1.8 ГБ) — 2 канала ≈ 3.6 ГБ.
+Планируйте RAM соответственно.
+
+### GUI
+
+Карточки каналов в GUI (см. скриншот в разделе «GUI-режим»):
+
+- **«+ Добавить канал»** — добавить карточку;
+- путь к модели + кнопка **Обзор...** + индикатор (✓/✗/⚠);
+- **Источник звука** — `FilterableDeviceComboBox`: ввод текста фильтрует
+  список, `▼` открывает полный список, `↑/↓/Enter/Esc` работают с клавиатуры;
+- **↻** — обновить список источников (общий для всех карточек);
+- **Имя устройства** — в карточке, уходит в `TranscriptServer`;
+- **Включён** — галочка;
+- **✕** — удалить карточку.
+
+---
 
 ## Источники звука
 
@@ -272,7 +421,7 @@ java -cp ... Main /etc/vosk-api/config.json --port=9000
 |---|---|---|---|
 | **Windows 10 2004+** (build ≥ 19041) | ✅ | ✅ | ✅ |
 | **Windows 8 / 10 < 2004** | ✅ | ✅ | ❌ |
-| **Windows 7** | ✅ | ❌ (WASAPI есть, но без loopback-флага) | ❌ |
+| **Windows 7** | ✅ | ❌ | ❌ |
 | **Linux** (PulseAudio/PipeWire) | ✅ (включая `Monitor of …`) | ❌ | ❌ |
 | **macOS** | ✅ (с BlackHole / Soundflower) | ❌ | ❌ |
 
@@ -288,31 +437,40 @@ java -cp ... Main /etc/vosk-api/config.json --port=9000
 ### Как это работает
 
 **LOOPBACK (Windows, любой билд с WASAPI)** — `WasapiLoopback`:
+
 - `IMMDeviceEnumerator::EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)`
 - `IAudioClient::Initialize(SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 500ms, mixFormat)`
 - `IAudioCaptureClient::GetBuffer` → конвертация в 16-bit LE mono `sampleRate` → Vosk.
 
 **PROCESS (Windows 10 2004+)** — `WasapiProcessLoopback`:
+
 - `mmdevapi!ActivateAudioInterfaceAsync(L"VAD\\Process_Loopback", IID_IAudioClient, &propVariant, completionHandler, &op)`
 - `propVariant` — `VT_BLOB`, содержит `AUDIOCLIENT_ACTIVATION_PARAMS`:
-  - `ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`
-  - `TargetProcessId = PID`
-  - `ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`
+    - `ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`
+    - `TargetProcessId = PID`
+    - `ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`
 - Фиктивный COM-объект `IActivateAudioInterfaceCompletionHandler` (vtable из 4 указателей) — ловит `ActivateCompleted`.
 - В callback: `IActivateAudioInterfaceAsyncOperation::GetActivateResult` → `IAudioClient*`.
 - Дальше — как в LOOPBACK.
 
-### Что выбрать
+**MIC (любая ОС)** — `MicrophoneCapture`:
 
-- **«Только голос из Zoom/Telegram/Discord»** → PROCESS с PID этого приложения.
-- **«Весь звук с наушников»** → LOOPBACK (или MIC с `Monitor of …` на Linux / BlackHole на macOS).
-- **«Микрофон»** → MIC.
+- `javax.sound.sampled.TargetDataLine`.
+- Если формат устройства не совпадает с `sampleRate` / mono / 16-bit LE —
+  конвертируется (downmix + линейный ресемплинг).
+- Пустое имя `audioDevice` — устройство по умолчанию; имя ищется по точному
+  и частичному совпадению с `Mixer.Info.getName()`.
 
-### Отличие PROCESS от LOOPBACK
+### Перечисление процессов (`ProcessEnumerator`)
 
-PROCESS захватывает **только** звук указанного процесса и его дочерних процессов (`INCLUDE_TARGET_PROCESS_TREE`).
-LOOPBACK захватывает **всё**, что играет на выбранном устройстве воспроизведения:
-музыка, уведомления, реклама, голоса созвонов, системные звуки — всё вместе.
+Для `process:<pid>` в GUI показывается список user-процессов:
+
+- исключён собственный процесс;
+- исключены системные каталоги (`System32`, `SysWOW64`, `WinSxS`, `SystemApps`, `Servicing`);
+- сортировка по имени (case-insensitive), затем по PID.
+
+Это **не** «только процессы, которые сейчас выводят звук» — для этого нужен
+`IAudioSessionManager2`. Пользователь сам выбирает нужный процесс.
 
 ### Проверка поддержки
 
@@ -326,6 +484,7 @@ LOOPBACK захватывает **всё**, что играет на выбра�
   "deviceLoopback": true,
   "processLoopback": true
 }
+```
 
 ---
 
@@ -352,12 +511,22 @@ LOOPBACK захватывает **всё**, что играет на выбра�
   "sampleRate": 16000,
   "activeRequests": 0,
   "port": 8087,
+  "platform": {
+    "os": "Windows 11",
+    "osVersion": "10.0",
+    "arch": "amd64",
+    "windows": true,
+    "windowsBuild": 22631,
+    "deviceLoopback": true,
+    "processLoopback": true
+  },
   "transcript": {
     "enabled": true,
     "deviceName": "my-pc",
     "serverUrl": "http://localhost:8080",
     "forwardToTranscript": true,
     "microphoneEnabled": false,
+    "audioDevice": "loopback:{0.0.0.00000000}.{...}",
     "sentOk": 12,
     "sentFailed": 0
   }
@@ -366,7 +535,8 @@ LOOPBACK захватывает **всё**, что играет на выбра�
 
 ### `GET /`
 
-Текстовая справка `text/plain; charset=utf-8` с текущими параметрами интеграции.
+Текстовая справка `text/plain; charset=utf-8` с текущими параметрами интеграции
+и платформенными возможностями.
 
 ---
 
@@ -379,7 +549,7 @@ LOOPBACK захватывает **всё**, что играет на выбра�
 [RECOGNIZED][clientName]text
 ```
 
-`VoskApiService` отправляет такие сообщения в двух случаях:
+`VoskApiService` отправляет такие сообщения в трёх случаях.
 
 ### Режим 1: пересылка результатов HTTP-запросов (`forwardToTranscript=true`)
 
@@ -388,21 +558,39 @@ LOOPBACK захватывает **всё**, что играет на выбра�
 3. Текст возвращается клиенту **и** отправляется в `TranscriptServer` как
    `[RECOGNIZED][<deviceName>]text`.
 
-### Режим 2: захват микрофона (`microphoneEnabled=true`)
+### Режим 2: одиночный захват микрофона (`microphoneEnabled=true`)
+
+Используется, **только если в `channels` нет enabled-карточек** (и только в
+серверном режиме — в GUI этот режим заменён на карточки каналов).
 
 1. Сервис открывает `TargetDataLine` (микрофон на машине сервиса)
    в формате PCM signed 16-bit LE mono `sampleRate`.
 2. Звук режется на чанки по 100 мс → `VoskEngine.Stream`.
 3. Partial → `[PARTIAL][<deviceName>]text`, финал → `[RECOGNIZED][<deviceName>]text`.
-4. Устройство выбирается по `audioDevice` (точное или частичное совпадение имени
-   микшера); пусто — устройство по умолчанию.
+4. Устройство выбирается по `audioDevice` (точное или частичное совпадение
+   имени микшера); пусто — устройство по умолчанию.
+
+### Режим 3: многоканальный захват (`channels`)
+
+Основной режим при работе с карточками.
+
+1. `MultiChannelManager.start(channels)` проходит по `enabled: true` карточкам.
+2. Для каждой — `ChannelRuntime`:
+    - `VoskEngine.createInstance(modelPath, rate)` — своя копия модели;
+    - `AudioSources.create(entry, rate, engine, deviceName)` — свой источник
+      (`MicrophoneCapture` / `WasapiLoopback` / `WasapiProcessLoopback`);
+    - в потоке распознавания — `VoskEngine.Stream` и отправка под своим
+      `deviceName`: `tc.sendRecognized(text, cfg.deviceName)`.
+3. Все каналы используют **общий** `TranscriptClient` (одна очередь + один
+   HTTP-воркер); имя устройства передаётся на уровне сообщения — см.
+   `TranscriptClient.sendRecognized(text, deviceName)`.
 
 ### Очередь и ретраи
 
-`TranscriptClient` — ограниченная очередь (512 сообщений) + поток-демон.
-`PARTIAL` вытесняются при переполнении; `RECOGNIZED` приоритетнее.
-При сетевой ошибке — 1 ретрай (500 мс). Статистика `sentOk`/`sentFailed`
-доступна в `/health`.
+`TranscriptClient` — ограниченная очередь (**1024** сообщения) + поток-демон.
+`PARTIAL` вытесняются при переполнении (освобождая место самому старому
+`PARTIAL`); `RECOGNIZED` приоритетнее. При сетевой ошибке — 1 ретрай (500 мс).
+Статистика `sentOk`/`sentFailed` доступна в `/health`.
 
 ---
 
@@ -413,21 +601,30 @@ Main
  ├─ args.length > 0 ?  runServerMode()  :  runGuiMode()
  │
  ├─ SERVER MODE
- │   • Config.load(args)  (с CLI-оверрайдами)
- │   • VoskEngine.init(modelPath)
- │   • TranscriptClient.init(...)     (если forward/mic)
- │   • MicrophoneCapture(audioDevice) (если mic)
- │   • ServerManager.start(port)      (если serverEnabled)
- │   • shutdown hook: mic.stop + server.stop + client.close + vosk.close
+ │   • Config.load(args)  (config.json + CLI-оверрайды)
+ │   • VoskEngine.init(modelPath)                         [для HTTP /v1/tools/asr]
+ │   • TranscriptClient.init(...)                         [если forward / channels / mic]
+ │   • MultiChannelManager.start(channels)                [если есть enabled-каналы]
+ │     └─ для каждого канала:
+ │         ChannelRuntime
+ │          ├─ VoskEngine.createInstance(modelPath)       ← своя копия модели
+ │          └─ AudioSources.create(entry, rate, engine, deviceName)
+ │              └─ MicrophoneCapture / WasapiLoopback / WasapiProcessLoopback
+ │                  └─ VoskEngine.Stream → TranscriptClient.sendRecognized(text, deviceName)
+ │   • ИЛИ MicrophoneCapture(audioDevice)                 [если каналов нет, но mic=true]
+ │   • ServerManager.start(port)                          [если serverEnabled]
+ │   • shutdown hook: channels.stop + mic.stop + server.stop + client.close + vosk.close
  │
  └─ GUI MODE
      • GuiApp (Swing)
-       ├─ выбор модели / микрофона / deviceName / transcriptUrl
-       ├─ галочки: serverEnabled, microphoneEnabled, forwardToTranscript
+       ├─ карточки каналов (channels): FilterableDeviceComboBox, modelPath, deviceName, enabled
+       ├─ глобальные поля: deviceName (для HTTP), transcriptUrl, forwardToTranscript,
+       │                   serverEnabled, port, apiKeys, debug
        ├─ 💾 Сохранить → Config.save()
        ├─ ▶ Запустить → VoskEngine.init (+ reload при смене пути)
-       │                ServerManager.start / MicrophoneCapture.start
-       └─ ■ Остановить → ServerManager.stop / MicrophoneCapture.stop
+       │                MultiChannelManager.start(channels)
+       │                ServerManager.start(port)
+       └─ ■ Остановить → MultiChannelManager.stop / ServerManager.stop
                          (модель Vosk остаётся загруженной)
 ```
 
@@ -440,13 +637,21 @@ Main
 | `Vosk model directory does not exist` | Неверный `modelPath`. Проверьте путь в GUI или `--modelPath=...` |
 | `Failed to bind port 8087` | Порт занят. Смените в GUI или `--port=...` |
 | GUI не открывается (серверный режим) | Переданы аргументы → запущен headless. Уберите аргументы |
-| `Nothing to do: serverEnabled=false and microphoneEnabled=false` | В серверном режиме оба режима выключены — включите хотя бы один |
+| `Nothing to do: serverEnabled=false, microphoneEnabled=false, channels empty` | В серверном режиме нет ни HTTP-сервера, ни каналов, ни одиночного микрофона — включите хотя бы один |
 | `microphoneEnabled=true, но TranscriptClient не инициализирован` | Внутренняя ошибка — проверьте `Main` |
 | `MicrophoneCapture: device not found ... falling back to default` | Указанного `audioDevice` нет. GUI покажет реальный список по кнопке ↻ |
 | `MicrophoneCapture: line not supported for format` | Нет микрофона / ОС не поддерживает `TargetDataLine` |
 | `TranscriptClient: queue full, dropping ...` | `TranscriptServer` недоступен, очередь переполнена |
 | Русский текст «кракозябрами» | Запускайте с `-Djna.encoding=UTF-8` (Main уже ставит это свойство) |
 | `{"text":""}` при непустом аудио | Тишина/шум, неверная модель или частота. Смотрите `DEBUG: Audio RMS` |
-| Сообщения в проекте 2 под одним именем | Несколько экземпляров используют одинаковый `deviceName`. Задайте уникальные |
+| Сообщения в проекте 2 под одним именем | Несколько экземпляров/каналов используют одинаковый `deviceName`. Задайте уникальные |
 | GUI: `⚠ Каталог существует, но не похож на модель Vosk` | В каталоге нет `am.conf` / `conf/` / `graph/` — это не модель Vosk |
 | GUI: после смены модели и «Запустить» — старая модель | Модель перезагружается автоматически при смене пути (см. лог `model path changed → reloading`) |
+| `ChannelRuntime[...]: cannot load Vosk model` | Модель канала не найдена/битая. Проверьте `channels[i].modelPath` |
+| `No channels started — see log above` | Все карточки `enabled: false` или ни одна не запустилась. Смотрите лог |
+| `process:... requires Application Loopback API` | Нужна Windows 10 2004+ (build 19041+). Проверьте `/health` → `platform.processLoopback` |
+| `loopback:... requires WASAPI loopback (Windows)` | `loopback:` доступен только в Windows |
+| `WasapiProcessLoopback: activation failed: 0x...` | Процесс недоступен (защищённый/системный) или API не поддерживается |
+| `WasapiLoopback: device not found` | Endpoint ID устарел (устройство переназначено). Перечислите источники в GUI (↻) и выберите заново |
+| Несколько каналов = высокая память | Каждый канал держит свою копию модели Vosk. Для `vosk-model-ru-0.10` (~1.8 ГБ) две карточки = ~3.6 ГБ |
+| Сообщения канала идут под `vosk-api-server-ch1` | В карточке не задано `deviceName`. Пустое значение → `deviceName + "-ch" + (i+1)` |

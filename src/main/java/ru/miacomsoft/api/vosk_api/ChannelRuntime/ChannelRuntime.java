@@ -5,28 +5,6 @@ import ru.miacomsoft.api.vosk_api.device.AudioSource;
 import ru.miacomsoft.api.vosk_api.device.AudioSources;
 import ru.miacomsoft.api.vosk_api.vosk.VoskEngine;
 
-/**
- * Рантайм одного канала многоканального захвата.
- *
- * Канал = карточка в GUI. Держит:
- *   • ChannelConfig   — исходные настройки (modelPath, audioDevice, deviceName, enabled);
- *   • VoskEngine      — СВОЙ экземпляр (своя копия модели Vosk!), загружается
- *                       при старте канала. Если два канала указывают один и тот
- *                       же modelPath — модель всё равно грузится ДВАЖДЫ
- *                       (требование многоканальности);
- *   • AudioSource     — захват звука с выбранного источника (MIC / LOOPBACK / PROCESS);
- *
- * Каждый AudioSource, созданный с этим engine и этим deviceName, шлёт
- * сообщения через ОБЩИЙ TranscriptClient под СВОИМ именем:
- *     [RECOGNIZED][<channel.deviceName>]text
- *     [PARTIAL][<channel.deviceName>]text
- *
- * Жизненный цикл:
- *     ChannelRuntime rt = new ChannelRuntime(cfg, sampleRate);
- *     rt.start();     // грузит модель + поднимает источник звука
- *     ...
- *     rt.stop();      // останавливает источник + освобождает модель
- */
 public final class ChannelRuntime {
 
     private final ChannelConfig config;
@@ -64,7 +42,6 @@ public final class ChannelRuntime {
             return;
         }
 
-        // ---- 1. Модель: СВОЙ экземпляр VoskEngine (своя копия модели) ----
         String modelPath = config.modelPath;
         if (modelPath == null || modelPath.isBlank()) {
             fail("modelPath is empty");
@@ -81,7 +58,6 @@ public final class ChannelRuntime {
             return;
         }
 
-        // ---- 2. Источник звука: с этим engine и этим deviceName ----
         try {
             AudioDeviceEntry entry = AudioDeviceEntry.fromConfigString(
                     config.audioDevice, config.audioDevice);
@@ -97,7 +73,6 @@ public final class ChannelRuntime {
         } catch (Throwable t) {
             fail("cannot start audio source: " + t.getMessage());
             Log.error("ChannelRuntime[" + label() + "]: source start failed", t);
-            // Освободить уже загруженную модель
             try { source.stop(); } catch (Exception ignored) {}
             source = null;
             try { engine.closeInstance(); } catch (Exception ignored) {}
@@ -115,6 +90,17 @@ public final class ChannelRuntime {
         if (source != null) {
             try { source.stop(); } catch (Exception e) {
                 Log.warn("ChannelRuntime[" + label() + "]: source.stop: " + e.getMessage());
+            }
+
+            // Даём потоку источника корректно завершиться до закрытия модели,
+            // чтобы MicrophoneCapture/WasapiLoopback не вызвали createStream()
+            // на уже закрытом движке.
+            long deadline = System.currentTimeMillis() + 1500;
+            while (source.isRunning() && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(20); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
             source = null;
         }

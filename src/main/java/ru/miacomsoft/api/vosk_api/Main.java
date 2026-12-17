@@ -18,17 +18,6 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * Точка входа.
- *
- * Серверный режим (есть аргументы):
- *   • если в config.json есть массив "channels" с включёнными карточками —
- *     запускается MultiChannelManager (каждый канал = свой VoskEngine-инстанс
- *     + свой AudioSource + своё deviceName);
- *   • иначе используется старый одиночный режим (microphoneEnabled).
- *
- * GUI-режим (нет аргументов): GuiApp с карточками каналов.
- */
 public final class Main {
 
     private Main() {}
@@ -113,7 +102,6 @@ public final class Main {
             return;
         }
 
-        // ---- Проверка доступности источников на этой ОС ----
         if (hasChannels) {
             for (ChannelConfig ch : cfg.getChannels()) {
                 if (!ch.enabled) continue;
@@ -129,14 +117,12 @@ public final class Main {
             validateAudioDevice(cfg.getAudioDevice(), "single microphone");
         }
 
-        // ---- Модель Vosk для HTTP-сервера (статический движок) ----
         if (cfg.isServerEnabled()) {
             Path modelPath = resolveModelPath(cfg.getModelPath());
             Log.info("Vosk model path (HTTP, resolved): " + modelPath);
 
             if (!Files.exists(modelPath)) {
                 Log.error("Vosk model directory does not exist: " + modelPath);
-                Log.error("Update \"modelPath\" in config.json — or pass --modelPath=<path>.");
                 for (String s : Config.MODEL_SUGGESTIONS) {
                     Log.error("  " + s);
                 }
@@ -158,14 +144,12 @@ public final class Main {
             }
         }
 
-        // ---- TranscriptClient ----
         if (cfg.isForwardToTranscript() || cfg.isMicrophoneEnabled() || hasChannels) {
             TranscriptClient.init(cfg.getTranscriptServerUrl(), cfg.getDeviceName());
         } else {
             Log.info("TranscriptClient disabled");
         }
 
-        // ---- Многоканальный или одиночный захват звука ----
         MultiChannelManager multiManager = null;
         AudioSource singleSource = null;
 
@@ -193,7 +177,6 @@ public final class Main {
             }
         }
 
-        // ---- HTTP-сервер ----
         ServerManager serverManager = new ServerManager();
         if (cfg.isServerEnabled()) {
             try {
@@ -236,6 +219,15 @@ public final class Main {
             VoskEngine.close();
             Log.info("Stopped.");
         }, "asr-shutdown"));
+
+        // ВАЖНО: удерживаем JVM живой. Все потоки захвата и TranscriptClient —
+        // daemon; без HTTP-сервера (serverEnabled=false) non-daemon потоков
+        // не остаётся, и JVM завершилась бы сразу после возврата из main().
+        try {
+            Thread.currentThread().join();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void validateAudioDevice(String audioSpec, String what) {

@@ -19,6 +19,21 @@ import java.util.Map;
 /**
  * Конфигурация сервиса «Voice input» (ASR).
  *
+ * Правила запуска:
+ *   • без аргументов               → GUI-режим;
+ *   • с любым аргументом           → серверный режим (headless);
+ *                                     параметры берутся из config.json;
+ *   • --key=value                  → оверрайды поверх config.json.
+ *
+ * Порядок поиска config.json (всегда, независимо от позиционных аргументов):
+ *   1) системное свойство -Dconfig=/abs/path/to/config.json (если файл существует);
+ *   2) config.json рядом с .jar;
+ *   3) ./config.json в рабочем каталоге;
+ *   4) если нигде нет — создаётся config.json по умолчанию.
+ *
+ * Позиционные аргументы (например "ok", "server", "start") НЕ являются
+ * путём к config.json — они лишь включают серверный режим.
+ *
  * Поддерживает два способа описания источников звука:
  *   1. Одиночный (устаревший, но поддерживаемый):
  *        "modelPath" / "audioDevice" / "deviceName" / "microphoneEnabled"
@@ -27,9 +42,6 @@ import java.util.Map;
  *          { "modelPath": "...", "audioDevice": "...", "deviceName": "...", "enabled": true },
  *          ...
  *        ]
- *
- * Если массив "channels" не пуст — используется многоканальный режим
- * (MultiChannelManager). Иначе — одиночный (как раньше).
  */
 public final class Config {
 
@@ -138,7 +150,7 @@ public final class Config {
 
     public static synchronized void load(String[] args) throws IOException {
         Map<String, String> overrides = parseOverrides(args);
-        Path path = findConfigPath(args);
+        Path path = findConfigPath();
 
         if (path == null) {
             path = chooseDefaultPath();
@@ -243,7 +255,7 @@ public final class Config {
             }
         }
 
-        // Применяем CLI-оверрайды
+        // Применяем CLI-оверрайды (--key=value)
         if (!overrides.isEmpty()) {
             Log.info("Applying CLI overrides (" + overrides.size() + "): " + overrides.keySet());
 
@@ -353,7 +365,7 @@ public final class Config {
     }
 
     // ============================================================
-    //  CLI overrides
+    //  CLI overrides (--key=value)
     // ============================================================
 
     private static Map<String, String> parseOverrides(String[] args) {
@@ -397,17 +409,26 @@ public final class Config {
     //  Пути
     // ============================================================
 
-    private static Path findConfigPath(String[] args) {
+    /**
+     * Поиск config.json. Позиционные аргументы НЕ используются
+     * (любой аргумент лишь включает серверный режим в Main).
+     *
+     *   1) -Dconfig=/abs/path.json — только если файл существует;
+     *   2) config.json рядом с jar;
+     *   3) ./config.json в рабочем каталоге;
+     *   4) null — тогда создаётся config.json по умолчанию.
+     */
+    private static Path findConfigPath() {
         String sysProp = System.getProperty("config");
         if (sysProp != null && !sysProp.isBlank()) {
-            return Paths.get(sysProp.trim());
-        }
-        if (args != null) {
-            for (String a : args) {
-                if (a == null || a.isBlank() || a.startsWith("-")) continue;
-                return Paths.get(a.trim());
+            Path p = Paths.get(sysProp.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
             }
+            Log.warn("System property -Dconfig='" + sysProp
+                    + "' does not point to an existing file — ignored");
         }
+
         Path jarConfig = jarDir().resolve("config.json");
         if (Files.isRegularFile(jarConfig)) {
             return jarConfig;
